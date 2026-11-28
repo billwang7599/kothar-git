@@ -167,7 +167,6 @@ describe('the Changes tab', () => {
       'Refresh',
       basename(dir),
       'main',
-      'Not pushed',
       'Uncommitted',
       'a.txt',
       '+0 −1',
@@ -197,7 +196,7 @@ describe('the Changes tab', () => {
       'Refresh',
       basename(dir),
       branch,
-      'Not pushed',
+      // No remote, so pushing means nothing here.
       'Uncommitted',
       'a.txt',
       '+1 −1',
@@ -251,7 +250,8 @@ describe('the Changes tab', () => {
     const t = await start()
     const id = t.create('Repo', [repo()])
     const view = await t.panel(id)
-    expect(textOf(view)).toEqual(['Pop out', 'Refresh', expect.any(String), 'main', 'Not pushed', 'No changes'])
+    // Nothing to read, so no Pop out; no remote and no commits, so no "Not pushed".
+    expect(textOf(view)).toEqual(['Refresh', expect.any(String), 'main', 'No changes'])
   })
 })
 

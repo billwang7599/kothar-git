@@ -46,7 +46,17 @@ export const LIVE_REFRESH_MS = 3000
 
 type Run = ExtensionHost['run']
 
-export type FileChange = { path: string; added?: number; removed?: number; binary?: boolean; untracked?: boolean }
+// from: the file's old path, when git found it renamed. staged: an uncommitted change that's in git's index, all of it
+// or only part (git add was run, then the file changed again).
+export type FileChange = {
+  path: string
+  from?: string
+  added?: number
+  removed?: number
+  binary?: boolean
+  untracked?: boolean
+  staged?: 'all' | 'part'
+}
 
 export type PrStatus = {
   number: number
@@ -70,6 +80,8 @@ export type RepoState = {
   behind?: number
   // What committed changes are counted against: the branch the checkout was made from, else the default branch.
   base?: string
+  // The repo has a remote to push to.
+  remote?: boolean
   committed: FileChange[]
   uncommitted: FileChange[]
   pr?: PrStatus
@@ -84,16 +96,42 @@ async function git(run: Run, cwd: string, args: string[], ok = [0]) {
 
 const tryGit = (run: Run, cwd: string, args: string[]) => git(run, cwd, args).then((out) => out.trim(), () => undefined)
 
+const counted = (path: string, added: string, removed: string): FileChange =>
+  added === '-' ? { path, binary: true } : { path, added: Number(added), removed: Number(removed) }
+
+// git diff --numstat, one line a file; or with -z, where a rename is "added\tremoved\t\0old\0new\0" (so a path with a
+// tab or a newline can't be misread, and a rename's two paths come apart without parsing git's "{a => b}").
 export function parseNumstat(out: string): FileChange[] {
-  return out
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => {
-      const [added = '', removed = '', ...rest] = line.split('\t')
-      const path = rest.join('\t')
-      return added === '-' ? { path, binary: true } : { path, added: Number(added), removed: Number(removed) }
-    })
+  if (!out.includes('\0')) {
+    return out
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => {
+        const [added = '', removed = '', ...rest] = line.split('\t')
+        return counted(rest.join('\t'), added, removed)
+      })
+  }
+  const parts = out.split('\0')
+  const files: FileChange[] = []
+  for (let i = 0; i < parts.length; i++) {
+    const head = parts[i]!.match(/^\n?([-\d]+)\t([-\d]+)\t([\s\S]*)$/)
+    if (!head) continue
+    const [, added = '', removed = '', path = ''] = head
+    if (path) files.push(counted(path, added, removed))
+    else {
+      const from = parts[++i] ?? ''
+      const to = parts[++i] ?? ''
+      files.push({ ...counted(to, added, removed), from })
+    }
+  }
+  return files
 }
+
+// The paths of git diff --name-only -z.
+const namesOf = (out: string) => new Set(out.split('\0').filter(Boolean))
+
+// numstat with renames found, for the lists.
+const NUMSTAT = ['diff', '--numstat', '-z', '--find-renames']
 
 export function checksOf(rollup: unknown): PrStatus['checks'] {
   if (!Array.isArray(rollup) || !rollup.length) return undefined
@@ -181,11 +219,13 @@ export async function repoState(run: Run, target: Target, pr?: (branch: string) 
   try {
     state.branch = await branchOf(run, path)
     // Reads that don't depend on each other run together, so a big repo's tab waits for the slowest, not the sum.
-    const [upstream, hasHead, defaultBase] = await Promise.all([
+    const [upstream, hasHead, defaultBase, remotes] = await Promise.all([
       tryGit(run, path, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}']),
       tryGit(run, path, ['rev-parse', '--verify', '--quiet', 'HEAD']),
       defaultBranch(run, path),
+      tryGit(run, path, ['remote']),
     ])
+    if (remotes) state.remote = true
     if (state.branch === 'HEAD' && hasHead) state.detached = hasHead.slice(0, 7)
     state.upstream = upstream
     if (state.upstream) {
@@ -197,9 +237,12 @@ export async function repoState(run: Run, target: Target, pr?: (branch: string) 
     const base = from && from !== state.branch ? from : defaultBase
     const forkPoint =
       hasHead && base && base !== state.branch ? await tryGit(run, path, ['merge-base', base, 'HEAD']) : undefined
-    const [committed, tracked, untracked, prStatus] = await Promise.all([
-      base && forkPoint ? git(run, path, ['diff', '--numstat', '--no-renames', forkPoint, 'HEAD']) : undefined,
-      hasHead ? git(run, path, ['diff', '--numstat', '--no-renames', 'HEAD']) : '',
+    const [committed, tracked, staged, unstaged, untracked, prStatus] = await Promise.all([
+      base && forkPoint ? git(run, path, [...NUMSTAT, forkPoint, 'HEAD']) : undefined,
+      hasHead ? git(run, path, [...NUMSTAT, 'HEAD']) : '',
+      // What's in the index against HEAD, and what's changed since in the working tree.
+      hasHead ? git(run, path, ['diff', '--cached', '--name-only', '-z', '--find-renames', 'HEAD']) : '',
+      hasHead ? git(run, path, ['diff', '--name-only', '-z']) : '',
       git(run, path, ['ls-files', '--others', '--exclude-standard']),
       pr && state.branch && state.branch !== 'HEAD' ? pr(state.branch) : undefined,
     ])
@@ -211,7 +254,13 @@ export async function repoState(run: Run, target: Target, pr?: (branch: string) 
       .split('\n')
       .filter(Boolean)
       .map((file) => ({ path: file, untracked: true }))
-    state.uncommitted = [...parseNumstat(tracked), ...added]
+    const inIndex = namesOf(staged)
+    const changedSince = namesOf(unstaged)
+    const stagedOf = (f: FileChange): FileChange => {
+      if (!inIndex.has(f.path)) return f
+      return { ...f, staged: changedSince.has(f.path) ? 'part' : 'all' }
+    }
+    state.uncommitted = [...parseNumstat(tracked).map(stagedOf), ...added]
     if (prStatus) state.pr = prStatus
   } catch (error) {
     state.error = errorText(error instanceof Error ? error.message : String(error), path)
@@ -227,9 +276,11 @@ export async function diffOf(run: Run, state: RepoState, group: Group, file: str
   const change = state[group].find((f) => f.path === file)
   if (!change) return ''
   if (change.untracked) return git(run, path, ['diff', '--no-index', '--', '/dev/null', file], [0, 1])
-  if (group === 'uncommitted') return git(run, path, ['diff', '--no-renames', 'HEAD', '--', file])
+  // A rename's diff needs both paths, or git sees only a new file.
+  const paths = change.from ? [change.from, file] : [file]
+  if (group === 'uncommitted') return git(run, path, ['diff', '--find-renames', 'HEAD', '--', ...paths])
   const forkPoint = (await git(run, path, ['merge-base', state.base!, 'HEAD'])).trim()
-  return git(run, path, ['diff', '--no-renames', forkPoint, 'HEAD', '--', file])
+  return git(run, path, ['diff', '--find-renames', forkPoint, 'HEAD', '--', ...paths])
 }
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
@@ -237,15 +288,20 @@ const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
 function fileItem(state: RepoState, group: Group, file: FileChange, selected?: Selected, comments = 0, popup = false): ExtensionListItem {
   const counts = file.binary ? 'binary' : file.untracked ? 'new' : `+${file.added} −${file.removed}`
   const value = { path: state.target.path, group, file: file.path }
-  const badges = comments > 0 ? { badges: [{ text: `${comments}`, tone: 'accent' as const, hint: plural(comments, 'comment') }] } : {}
+  const marks: NonNullable<ExtensionListItem['badges']> = []
+  if (file.staged === 'all') marks.push({ text: 'staged', tone: 'muted', hint: 'Staged for the next commit' })
+  if (file.staged === 'part') marks.push({ text: 'partly staged', tone: 'muted', hint: 'Some of its changes are staged for the next commit' })
+  if (comments > 0) marks.push({ text: `${comments}`, tone: 'accent', hint: plural(comments, 'comment') })
+  const badges = marks.length ? { badges: marks } : {}
+  const label = file.from ? `${file.from} → ${file.path}` : file.path
   // The tab is a menu: a file's row opens its diff in the pop-out, never under the row.
   if (popup) {
-    return { key: `${group}:${file.path}`, label: file.path, path: true, detail: counts, ...badges, action: { name: 'review', value }, popup: REVIEW, hint: 'Open the diff' }
+    return { key: `${group}:${file.path}`, label, path: true, detail: counts, ...badges, action: { name: 'review', value }, popup: REVIEW, hint: 'Open the diff' }
   }
   const open = selected?.path === state.target.path && selected.group === group && selected.file === file.path
   return {
     key: `${group}:${file.path}`,
-    label: file.path,
+    label,
     path: true,
     detail: counts,
     selected: open,
@@ -265,9 +321,9 @@ const CHECK_TONES: Record<NonNullable<PrStatus['checks']>, ExtensionTone> = {
 // A diff, or why it couldn't be read.
 export type Diff = string | { error: string }
 
-// What a repo's view needs besides git: the user's comments on it, whether it offers a pop-out, and whether its files'
-// rows open their diffs in the pop-out (the tab) rather than below them.
-export type RepoViewOptions = { comments?: ReviewComment[]; popout?: boolean; diffKey?: string; popup?: boolean }
+// What a repo's view needs besides git: the user's comments on it, and whether its files' rows open their diffs in the
+// pop-out (the tab) rather than below them.
+export type RepoViewOptions = { comments?: ReviewComment[]; diffKey?: string; popup?: boolean }
 
 export const diffKeyOf = (s: Selected) => `${s.path}\n${s.group}\n${s.file}`
 
@@ -302,8 +358,9 @@ function badgesOf(state: RepoState, comments: number): NonNullable<ExtensionList
     if (behind) {
       badges.push({ text: `↓${behind}`, tone: 'warning', hint: `${plural(behind, 'commit')} on ${upstream} not here` })
     }
-  } else if (state.branch && state.branch !== 'HEAD') {
-    badges.push({ text: 'Not pushed', tone: 'faint', hint: 'The branch has no upstream' })
+  } else if (state.remote && state.branch && state.branch !== 'HEAD' && state.committed.length) {
+    // Only where pushing means something: a repo with a remote, and a branch with commits its base doesn't have.
+    badges.push({ text: 'Not pushed', tone: 'faint', hint: 'The branch has commits and no upstream' })
   }
   if (state.pr) {
     badges.push({ text: state.pr.state.toLowerCase(), tone: PR_TONES[state.pr.state] ?? 'muted' })
@@ -317,18 +374,6 @@ export function repoView(state: RepoState, selected?: Selected, diff?: Diff, opt
   const { target } = state
   const title = target.label ?? basename(target.folder)
   const hint = target.label ? `${title}\n${target.path}` : target.path
-  const popout: ExtensionView[] = options.popout
-    ? [
-        {
-          type: 'button',
-          label: 'Pop out',
-          variant: 'ghost',
-          action: { name: 'popout', value: { path: target.path } },
-          popup: REVIEW,
-          hint: 'Open these changes in a large view, to read the diffs and comment on them',
-        },
-      ]
-    : []
   if (state.error) {
     return { type: 'section', title, hint, children: [{ type: 'text', text: state.error, tone: 'error', small: true }] }
   }
@@ -355,7 +400,7 @@ export function repoView(state: RepoState, selected?: Selected, diff?: Diff, opt
   group('uncommitted', 'Uncommitted', state.uncommitted)
   group('committed', `Committed since ${state.base}`, state.committed)
   if (!state.uncommitted.length && !state.committed.length) children.push({ type: 'empty', text: 'No changes' })
-  return { type: 'section', title, hint, badges: badgesOf(state, comments.length), buttons: popout, children }
+  return { type: 'section', title, hint, badges: badgesOf(state, comments.length), children }
 }
 
 // path → numstat line, and HEAD: enough to tell which files a turn touched.
@@ -686,16 +731,22 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         async render(chat, { host }) {
           const { states } = await panelState(host, chat, PANEL)
           const comments = commentsFor(host, chat.id, states)
+          // One Pop out for every repo, and none when there's nothing to read.
+          const changed = states.some((s) => s.uncommitted.length || s.committed.length)
           const top: ExtensionView[] = [
             ...sendButton(comments.length),
-            {
-              type: 'button',
-              label: 'Pop out',
-              variant: 'ghost',
-              action: { name: 'popout' },
-              popup: REVIEW,
-              hint: 'Open the changes in a large view, to read the diffs and comment on them',
-            },
+            ...(changed
+              ? [
+                  {
+                    type: 'button',
+                    label: 'Pop out',
+                    variant: 'ghost',
+                    action: { name: 'popout' },
+                    popup: REVIEW,
+                    hint: 'Open the changes in a large view, to read the diffs and comment on them',
+                  } satisfies ExtensionView,
+                ]
+              : []),
             {
               type: 'button',
               label: 'Refresh',
@@ -710,7 +761,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
             children: [
               { type: 'row', justify: 'end', children: top },
               // One line a file; a diff opens in the pop-out.
-              ...states.map((s) => repoView(s, undefined, undefined, { comments, popout: states.length > 1, popup: true })),
+              ...states.map((s) => repoView(s, undefined, undefined, { comments, popup: true })),
             ],
           }
         },
@@ -762,7 +813,12 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
                   type: 'stack',
                   gap: 'tight',
                   children: [
-                    { type: 'text', text: pick.file, mono: true, hint: `${picked.target.label ?? basename(picked.target.folder)} · ${pick.group}` },
+                    {
+                      type: 'text',
+                      text: ((from) => (from ? `${from} → ${pick.file}` : pick.file))(picked[pick.group].find((f) => f.path === pick.file)?.from),
+                      mono: true,
+                      hint: `${picked.target.label ?? basename(picked.target.folder)} · ${pick.group}`,
+                    },
                     typeof diff === 'object'
                       ? { type: 'text', text: diff.error, tone: 'error', small: true }
                       : diff?.trim()
