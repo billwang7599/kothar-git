@@ -18,6 +18,7 @@ import {
   PR_TTL_MS,
   repoState,
   repoView,
+  REVIEW,
   targetsOf,
   type RepoState,
 } from './index.ts'
@@ -206,12 +207,13 @@ describe('the Changes tab', () => {
       'b.txt',
       '+1 −0',
     ])
-    const open = { name: 'open', value: { path: t.chat(id).worktrees![dir]!.path, group: 'committed', file: 'b.txt' } }
-    const opened = await t.panel(id, { action: open })
-    const diff = textOf(opened).find((text) => text.startsWith('diff --git'))
-    expect(diff).toContain('+see')
-    const closed = await t.panel(id, { action: open })
-    expect(textOf(closed).some((text) => text.startsWith('diff --git'))).toBe(false)
+    // A file's row is one line that opens its diff in the pop-out; the tab never unfolds a diff under it.
+    const row = viewsIn(view).flatMap((v) => (v.type === 'list' ? v.items : [])).find((i) => i.label === 'b.txt')!
+    expect(row).toMatchObject({ popup: REVIEW, action: { name: 'review' } })
+    const tab = await t.panel(id, { action: row.action! })
+    expect(textOf(tab).some((text) => text.startsWith('diff --git'))).toBe(false)
+    const popped = await t.panel(id, undefined, REVIEW)
+    expect(textOf(popped).find((text) => text.startsWith('diff --git'))).toContain('+see')
   })
 
   it('notes nothing after a turn that changed no files', async () => {
@@ -254,28 +256,27 @@ describe('the Changes tab', () => {
 })
 
 describe('the Changes tab, polished', () => {
-  it('opens a diff without reading every repo again, and closes a file that left its group', async () => {
+  it('opens a diff in the pop-out without reading the repo again for the tab, and closes a file that left its group', async () => {
     const dir = repo()
     const t = await start()
     const id = t.create('Repo', [dir])
     writeFileSync(join(dir, 'a.txt'), 'one\nTWO\n')
     await t.panel(id)
     const before = t.gitCalls.length
-    const open = { name: 'open', value: { path: dir, group: 'uncommitted', file: 'a.txt' } }
-    const opened = await t.panel(id, { action: open })
-    expect(textOf(opened).find((text) => text.startsWith('diff --git'))).toContain('+TWO')
-    // Only the diff itself: the repo's state is the one the tab already shows.
-    expect(t.gitCalls.slice(before).map((args) => args.slice(2, 3))).toEqual([['diff']])
-    // The agent commits the file: it leaves Uncommitted, and its diff closes rather than show nothing.
+    const review = { name: 'review', value: { path: dir, group: 'uncommitted', file: 'a.txt' } }
+    const tab = await t.panel(id, { action: review })
+    // The tab draws again from the state it already showed, and reads no diff.
+    expect(t.gitCalls.slice(before).map((args) => args[2])).not.toContain('diff')
+    expect(t.gitCalls.slice(before).map((args) => args[2])).not.toContain('status')
+    expect(textOf(tab).some((text) => text.startsWith('diff --git'))).toBe(false)
+    expect(textOf(await t.panel(id, undefined, REVIEW)).find((text) => text.startsWith('diff --git'))).toContain('+TWO')
+    // The agent commits the file: it leaves Uncommitted, and the pop-out shows no diff rather than a stale one.
     sh(dir, 'commit', '-q', '-am', 'two')
-    const after = await t.panel(id, { action: { name: 'refresh' } })
+    await t.panel(id, { action: { name: 'refresh' } })
+    const after = await t.panel(id, undefined, REVIEW)
     expect(textOf(after).some((text) => text.startsWith('diff --git'))).toBe(false)
     expect(textOf(after)).toContain('No changes')
-    writeFileSync(join(dir, 'a.txt'), 'one\nthree\n')
-    const again = await t.panel(id, { action: { name: 'refresh' } })
-    expect(textOf(again).some((text) => text.startsWith('diff --git'))).toBe(false)
   })
-
 })
 
 describe('reading git, edge cases', () => {
@@ -445,14 +446,14 @@ describe('review comments', () => {
     const t = await start()
     const id = t.create('Repo', [dir])
     await t.panel(id)
-    const opened = await t.panel(id, { action: { name: 'open', value: { path: dir, group: 'uncommitted', file: 'a.txt' } } })
+    const opened = await t.panel(id, { action: { name: 'open', value: { path: dir, group: 'uncommitted', file: 'a.txt' } } }, REVIEW)
     const diff = diffIn(opened)!
     expect(diff).toMatchObject({ comment: 'comment', remove: 'uncomment', comments: [] })
     const lines = diff.text.split('\n')
     const added = lines.indexOf('+TWO')
     // Two lines: the removed "two" and the added "TWO".
-    await t.panel(id, { action: { name: 'comment', value: { start: added - 1, end: added, text: 'Keep it lower case' } } })
-    const commented = await t.panel(id)
+    await t.panel(id, { action: { name: 'comment', value: { start: added - 1, end: added, text: 'Keep it lower case' } } }, REVIEW)
+    const commented = await t.panel(id, undefined, REVIEW)
     expect(diffIn(commented)!.comments).toEqual([{ id: expect.any(String), text: 'Keep it lower case', start: added - 1, end: added }])
     expect(textOf(commented)).toEqual(expect.arrayContaining(['Send 1 comment', '1 comment']))
     const file = join(t.garage, 'chats', id, 'review-comments.json')
@@ -462,20 +463,20 @@ describe('review comments', () => {
     ])
     const commentId = saved[0].id
     // A line that's only context can take one too; a hunk header can't.
-    await t.panel(id, { action: { name: 'comment', value: { start: added + 1, end: added + 1, text: 'And this' } } })
+    await t.panel(id, { action: { name: 'comment', value: { start: added + 1, end: added + 1, text: 'And this' } } }, REVIEW)
     const header = lines.findIndex((l) => l.startsWith('@@'))
-    await t.panel(id, { action: { name: 'comment', value: { start: header, end: header, text: 'No' } } })
+    await t.panel(id, { action: { name: 'comment', value: { start: header, end: header, text: 'No' } } }, REVIEW)
     expect(JSON.parse(readFileSync(file, 'utf8'))).toHaveLength(2)
-    await t.panel(id, { action: { name: 'comment', value: { id: commentId, text: 'Lower case, please' } } })
+    await t.panel(id, { action: { name: 'comment', value: { id: commentId, text: 'Lower case, please' } } }, REVIEW)
     const second = JSON.parse(readFileSync(file, 'utf8'))[1].id
-    await t.panel(id, { action: { name: 'uncomment', value: second } })
+    await t.panel(id, { action: { name: 'uncomment', value: second } }, REVIEW)
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual([expect.objectContaining({ id: commentId, text: 'Lower case, please' })])
 
     // A new core on the same garage, as after a restart or a reload, still has it.
     await t.close()
     const again = await start(() => {}, noGh, { now: 0 }, t.garage)
     await again.panel(id)
-    const back = await again.panel(id, { action: { name: 'open', value: { path: dir, group: 'uncommitted', file: 'a.txt' } } })
+    const back = await again.panel(id, { action: { name: 'open', value: { path: dir, group: 'uncommitted', file: 'a.txt' } } }, REVIEW)
     expect(diffIn(back)!.comments).toEqual([expect.objectContaining({ id: commentId, text: 'Lower case, please' })])
   })
 
@@ -487,9 +488,9 @@ describe('review comments', () => {
     const id = t.create('Repo', [dir])
     await t.panel(id)
     for (const [file, line, text] of [['a.txt', '+TWO', 'Lower case'], ['b.txt', '+see', 'Spell it "sea"']] as const) {
-      const opened = await t.panel(id, { action: { name: 'open', value: { path: dir, group: 'uncommitted', file } } })
+      const opened = await t.panel(id, { action: { name: 'open', value: { path: dir, group: 'uncommitted', file } } }, REVIEW)
       const at = diffIn(opened)!.text.split('\n').indexOf(line)
-      await t.panel(id, { action: { name: 'comment', value: { start: at, end: at, text } } })
+      await t.panel(id, { action: { name: 'comment', value: { start: at, end: at, text } } }, REVIEW)
     }
     expect(buttonsIn(await t.panel(id))).toContain('Send 2 comments')
     await t.panel(id, { action: { name: 'send' } })

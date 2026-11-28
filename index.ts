@@ -234,8 +234,14 @@ export async function diffOf(run: Run, state: RepoState, group: Group, file: str
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
 
-function fileItem(state: RepoState, group: Group, file: FileChange, selected?: Selected, comments = 0): ExtensionListItem {
+function fileItem(state: RepoState, group: Group, file: FileChange, selected?: Selected, comments = 0, popup = false): ExtensionListItem {
   const counts = file.binary ? 'binary' : file.untracked ? 'new' : `+${file.added} −${file.removed}`
+  const value = { path: state.target.path, group, file: file.path }
+  const badges = comments > 0 ? { badges: [{ text: `${comments}`, tone: 'accent' as const, hint: plural(comments, 'comment') }] } : {}
+  // The tab is a menu: a file's row opens its diff in the pop-out, never under the row.
+  if (popup) {
+    return { key: `${group}:${file.path}`, label: file.path, path: true, detail: counts, ...badges, action: { name: 'review', value }, popup: REVIEW, hint: 'Open the diff' }
+  }
   const open = selected?.path === state.target.path && selected.group === group && selected.file === file.path
   return {
     key: `${group}:${file.path}`,
@@ -243,8 +249,8 @@ function fileItem(state: RepoState, group: Group, file: FileChange, selected?: S
     path: true,
     detail: counts,
     selected: open,
-    ...(comments > 0 && { badges: [{ text: `${comments}`, tone: 'accent' as const, hint: plural(comments, 'comment') }] }),
-    action: { name: 'open', value: { path: state.target.path, group, file: file.path } },
+    ...badges,
+    action: { name: 'open', value },
     hint: open ? 'Hide the diff' : 'Show the diff',
   }
 }
@@ -259,8 +265,9 @@ const CHECK_TONES: Record<NonNullable<PrStatus['checks']>, ExtensionTone> = {
 // A diff, or why it couldn't be read.
 export type Diff = string | { error: string }
 
-// What a repo's view needs besides git: the user's comments on it, and whether it offers a pop-out.
-export type RepoViewOptions = { comments?: ReviewComment[]; popout?: boolean; diffKey?: string }
+// What a repo's view needs besides git: the user's comments on it, whether it offers a pop-out, and whether its files'
+// rows open their diffs in the pop-out (the tab) rather than below them.
+export type RepoViewOptions = { comments?: ReviewComment[]; popout?: boolean; diffKey?: string; popup?: boolean }
 
 export const diffKeyOf = (s: Selected) => `${s.path}\n${s.group}\n${s.file}`
 
@@ -333,11 +340,11 @@ export function repoView(state: RepoState, selected?: Selected, diff?: Diff, opt
     children.push({ type: 'text', text: heading, tone: 'muted', small: true })
     const shown = files.slice(0, FILES_MAX)
     const count = (file: string) => comments.filter((c) => c.group === name && c.file === file).length
-    children.push({ type: 'list', label: heading, items: shown.map((f) => fileItem(state, name, f, selected, count(f.path))) })
+    children.push({ type: 'list', label: heading, items: shown.map((f) => fileItem(state, name, f, selected, count(f.path), options.popup)) })
     if (files.length > shown.length) {
       children.push({ type: 'text', text: `and ${plural(files.length - shown.length, 'more file')}`, tone: 'muted', small: true })
     }
-    const open = selected?.path === target.path && selected.group === name
+    const open = !options.popup && selected?.path === target.path && selected.group === name
     if (!open || diff === undefined || !shown.some((f) => f.path === selected.file)) return
     if (typeof diff !== 'string') {
       children.push({ type: 'text', text: diff.error, tone: 'error', small: true })
@@ -579,6 +586,16 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
       host.refresh(chat.id)
       return
     }
+    if (action.name === 'review') {
+      // A file's row in the tab: the pop-out opens on that file.
+      const value = action.value as { path?: unknown; group?: unknown; file?: unknown } | null
+      const { path, group, file } = value ?? {}
+      if (typeof path !== 'string' || typeof file !== 'string' || (group !== 'uncommitted' && group !== 'committed')) return
+      selected.set(keyOf(chat.id, REVIEW), { path, group, file })
+      reuse.add(key)
+      host.refresh(chat.id)
+      return
+    }
     if (action.name === 'open') {
       const value = action.value as { path?: unknown; group?: unknown; file?: unknown } | null
       const { path, group, file } = value ?? {}
@@ -666,7 +683,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         title: 'Changes',
         shown: (chat, { host }) => chat.keepsContext && targetsOf(host, chat.id).length > 0,
         async render(chat, { host }) {
-          const { states, pick, picked, diff } = await panelState(host, chat, PANEL)
+          const { states } = await panelState(host, chat, PANEL)
           const comments = commentsFor(host, chat.id, states)
           const top: ExtensionView[] = [
             ...sendButton(comments.length),
@@ -691,9 +708,8 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
             gap: 'normal',
             children: [
               { type: 'row', justify: 'end', children: top },
-              ...states.map((s) =>
-                repoView(s, pick, s === picked ? diff : undefined, { comments, popout: states.length > 1 }),
-              ),
+              // One line a file; a diff opens in the pop-out.
+              ...states.map((s) => repoView(s, undefined, undefined, { comments, popout: states.length > 1, popup: true })),
             ],
           }
         },
