@@ -8,9 +8,6 @@ import { sandboxingMachine } from '@kothar/core/test-machine'
 import { anchorOf, diffRows } from './review.ts'
 import { diffOf, parseNumstat, repoState, repoView } from './index.ts'
 
-// R15, reviewing an agent's changes: renames found and shown "a → b", staged files marked, and "Not pushed" only where
-// pushing means something.
-
 const cleanups: (() => void)[] = []
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup()
@@ -37,7 +34,7 @@ const target = (dir: string) => ({ folder: dir, path: dir })
 const items = (view: ExtensionView): ExtensionListItem[] =>
   view.type === 'list' ? view.items : 'children' in view && Array.isArray(view.children) ? view.children.flatMap(items) : []
 
-it('reads numstat -z, renames included, and plain numstat as before', () => {
+it('reads numstat -z, renames included, and plain numstat', () => {
   expect(parseNumstat('1\t2\ta.txt\n-\t-\tlogo.png\n')).toEqual([
     { path: 'a.txt', added: 1, removed: 2 },
     { path: 'logo.png', binary: true },
@@ -49,7 +46,7 @@ it('reads numstat -z, renames included, and plain numstat as before', () => {
   ])
 })
 
-it('finds a rename, shows it as "a → b", and diffs it with both paths', async () => {
+it('finds a rename, shows it as "a → b", diffs it with both paths, and anchors comments in the new lines', async () => {
   const dir = repo()
   sh(dir, 'mv', 'old name.txt', 'new name.txt')
   writeFileSync(join(dir, 'new name.txt'), Array.from({ length: 20 }, (_, i) => `line ${i === 4 ? 'FIVE' : i + 1}`).join('\n') + '\n')
@@ -61,7 +58,6 @@ it('finds a rename, shows it as "a → b", and diffs it with both paths', async 
   const diff = await diffOf(run, state, 'uncommitted', 'new name.txt')
   expect(diff).toContain('rename from old name.txt')
   expect(diff).toContain('+line FIVE')
-  // A comment's anchor is in the new file's lines, however many header lines the rename adds.
   const rows = diffRows(diff)
   const at = rows.findIndex((r) => r.text === '+line FIVE')
   expect(anchorOf(rows, at, at)).toMatchObject({ from: { new: 5 }, quote: '+line FIVE' })
@@ -93,11 +89,9 @@ it('says "Not pushed" only for a branch with commits in a repo with a remote', a
   sh(dir, 'checkout', '-q', '-b', 'work')
   writeFileSync(join(dir, 'a.txt'), 'two\n')
   sh(dir, 'commit', '-q', '-am', 'second')
-  // No remote: nowhere to push.
   expect(await header(dir)).not.toContain('Not pushed')
   sh(dir, 'remote', 'add', 'origin', 'https://example.invalid/r.git')
   expect(await header(dir)).toContain('Not pushed')
-  // A branch with nothing its base lacks has nothing to push.
   sh(dir, 'checkout', '-q', '-b', 'empty', 'main')
   expect(await header(dir)).not.toContain('Not pushed')
 })

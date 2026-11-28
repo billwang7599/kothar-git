@@ -46,8 +46,7 @@ export const LIVE_REFRESH_MS = 3000
 
 type Run = ExtensionHost['run']
 
-// from: the file's old path, when git found it renamed. staged: an uncommitted change that's in git's index, all of it
-// or only part (git add was run, then the file changed again).
+// from: a rename's old path. staged: how much of an uncommitted change is in git's index.
 export type FileChange = {
   path: string
   from?: string
@@ -80,7 +79,6 @@ export type RepoState = {
   behind?: number
   // What committed changes are counted against: the branch the checkout was made from, else the default branch.
   base?: string
-  // The repo has a remote to push to.
   remote?: boolean
   committed: FileChange[]
   uncommitted: FileChange[]
@@ -99,8 +97,7 @@ const tryGit = (run: Run, cwd: string, args: string[]) => git(run, cwd, args).th
 const counted = (path: string, added: string, removed: string): FileChange =>
   added === '-' ? { path, binary: true } : { path, added: Number(added), removed: Number(removed) }
 
-// git diff --numstat, one line a file; or with -z, where a rename is "added\tremoved\t\0old\0new\0" (so a path with a
-// tab or a newline can't be misread, and a rename's two paths come apart without parsing git's "{a => b}").
+// git diff --numstat, plain or with -z, where a rename is "added\tremoved\t\0old\0new\0".
 export function parseNumstat(out: string): FileChange[] {
   if (!out.includes('\0')) {
     return out
@@ -127,10 +124,8 @@ export function parseNumstat(out: string): FileChange[] {
   return files
 }
 
-// The paths of git diff --name-only -z.
 const namesOf = (out: string) => new Set(out.split('\0').filter(Boolean))
 
-// numstat with renames found, for the lists.
 const NUMSTAT = ['diff', '--numstat', '-z', '--find-renames']
 
 export function checksOf(rollup: unknown): PrStatus['checks'] {
@@ -240,7 +235,6 @@ export async function repoState(run: Run, target: Target, pr?: (branch: string) 
     const [committed, tracked, staged, unstaged, untracked, prStatus] = await Promise.all([
       base && forkPoint ? git(run, path, [...NUMSTAT, forkPoint, 'HEAD']) : undefined,
       hasHead ? git(run, path, [...NUMSTAT, 'HEAD']) : '',
-      // What's in the index against HEAD, and what's changed since in the working tree.
       hasHead ? git(run, path, ['diff', '--cached', '--name-only', '-z', '--find-renames', 'HEAD']) : '',
       hasHead ? git(run, path, ['diff', '--name-only', '-z']) : '',
       git(run, path, ['ls-files', '--others', '--exclude-standard']),
@@ -321,8 +315,7 @@ const CHECK_TONES: Record<NonNullable<PrStatus['checks']>, ExtensionTone> = {
 // A diff, or why it couldn't be read.
 export type Diff = string | { error: string }
 
-// What a repo's view needs besides git: the user's comments on it, and whether its files' rows open their diffs in the
-// pop-out (the tab) rather than below them.
+// popup: file rows open their diffs in the pop-out rather than below them.
 export type RepoViewOptions = { comments?: ReviewComment[]; diffKey?: string; popup?: boolean }
 
 export const diffKeyOf = (s: Selected) => `${s.path}\n${s.group}\n${s.file}`
@@ -359,7 +352,6 @@ function badgesOf(state: RepoState, comments: number): NonNullable<ExtensionList
       badges.push({ text: `↓${behind}`, tone: 'warning', hint: `${plural(behind, 'commit')} on ${upstream} not here` })
     }
   } else if (state.remote && state.branch && state.branch !== 'HEAD' && state.committed.length) {
-    // Only where pushing means something: a repo with a remote, and a branch with commits its base doesn't have.
     badges.push({ text: 'Not pushed', tone: 'faint', hint: 'The branch has commits and no upstream' })
   }
   if (state.pr) {
@@ -731,7 +723,6 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         async render(chat, { host }) {
           const { states } = await panelState(host, chat, PANEL)
           const comments = commentsFor(host, chat.id, states)
-          // One Pop out for every repo, and none when there's nothing to read.
           const changed = states.some((s) => s.uncommitted.length || s.committed.length)
           const top: ExtensionView[] = [
             ...sendButton(comments.length),
