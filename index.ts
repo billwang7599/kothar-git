@@ -681,6 +681,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
       {
         id: PANEL,
         title: 'Changes',
+        icon: 'diff',
         shown: (chat, { host }) => chat.keepsContext && targetsOf(host, chat.id).length > 0,
         async render(chat, { host }) {
           const { states } = await panelState(host, chat, PANEL)
@@ -720,6 +721,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
       {
         id: REVIEW,
         title: 'Changes',
+        icon: 'diff',
         placement: 'popup',
         shown: (chat, { host }) => chat.keepsContext && targetsOf(host, chat.id).length > 0,
         async render(chat, { host }) {
