@@ -251,7 +251,7 @@ function fileItem(state: RepoState, group: Group, file: FileChange, selected?: S
     selected: open,
     ...badges,
     action: { name: 'open', value },
-    hint: open ? 'Hide the diff' : 'Show the diff',
+    hint: 'Show the diff',
   }
 }
 
