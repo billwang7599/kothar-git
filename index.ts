@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { basename } from 'node:path'
+import { basename, join } from 'node:path'
 import type {
   ChatDetail,
   Checkout,
@@ -8,11 +8,13 @@ import type {
   ExtensionContext,
   ExtensionHost,
   ExtensionListItem,
+  ExtensionStorage,
   ExtensionTone,
   ExtensionValues,
   ExtensionView,
 } from '@kothar/extension-api'
 import { cleanupCheckout, cleanupStrayWorktrees } from './cleanup.ts'
+import { attributeKinds, DIFF_CONTEXT, fingerprints, generatedKind, loadViewed, saveViewed, viewKey } from './less-noise.ts'
 import {
   anchorOf,
   diffRows,
@@ -55,6 +57,12 @@ export type FileChange = {
   binary?: boolean
   untracked?: boolean
   staged?: 'all' | 'part'
+  // The kind of file nobody reads line by line ("lock file"), so its diff starts folded.
+  generated?: string
+  // Only whitespace changed, and whitespace changes are hidden.
+  whitespace?: boolean
+  // Marked viewed, and unchanged since.
+  viewed?: boolean
 }
 
 export type PrStatus = {
@@ -206,7 +214,23 @@ async function branchOf(run: Run, path: string) {
   return (await git(run, path, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim()
 }
 
-export async function repoState(run: Run, target: Target, pr?: (branch: string) => Promise<PrStatus | undefined>) {
+// The counts with whitespace ignored, for files git -w still lists; the rest changed only in whitespace.
+function withoutWhitespace(files: FileChange[], counted: FileChange[]): FileChange[] {
+  const by = new Map(counted.map((f) => [f.path, f]))
+  return files.map((f) => {
+    if (f.binary || f.untracked) return f
+    const w = by.get(f.path)
+    return w ? { ...f, added: w.added, removed: w.removed } : { ...f, added: 0, removed: 0, whitespace: true }
+  })
+}
+
+// whitespace: count changes as git diff -w does.
+export async function repoState(
+  run: Run,
+  target: Target,
+  pr?: (branch: string) => Promise<PrStatus | undefined>,
+  options: { whitespace?: boolean } = {},
+) {
   const state: RepoState = { target, committed: [], uncommitted: [] }
   const { path } = target
   // The user's folder was moved or deleted. The Machine is this computer for now, so the file system can tell.
@@ -232,17 +256,21 @@ export async function repoState(run: Run, target: Target, pr?: (branch: string) 
     const base = from && from !== state.branch ? from : defaultBase
     const forkPoint =
       hasHead && base && base !== state.branch ? await tryGit(run, path, ['merge-base', base, 'HEAD']) : undefined
-    const [committed, tracked, staged, unstaged, untracked, prStatus] = await Promise.all([
+    const hide = options.whitespace === true
+    const [committed, tracked, staged, unstaged, untracked, prStatus, committedW, trackedW] = await Promise.all([
       base && forkPoint ? git(run, path, [...NUMSTAT, forkPoint, 'HEAD']) : undefined,
       hasHead ? git(run, path, [...NUMSTAT, 'HEAD']) : '',
       hasHead ? git(run, path, ['diff', '--cached', '--name-only', '-z', '--find-renames', 'HEAD']) : '',
       hasHead ? git(run, path, ['diff', '--name-only', '-z']) : '',
       git(run, path, ['ls-files', '--others', '--exclude-standard']),
       pr && state.branch && state.branch !== 'HEAD' ? pr(state.branch) : undefined,
+      hide && base && forkPoint ? git(run, path, [...NUMSTAT, '-w', forkPoint, 'HEAD']) : undefined,
+      hide && hasHead ? git(run, path, [...NUMSTAT, '-w', 'HEAD']) : undefined,
     ])
     if (base && committed !== undefined) {
       state.base = base
       state.committed = parseNumstat(committed)
+      if (committedW !== undefined) state.committed = withoutWhitespace(state.committed, parseNumstat(committedW))
     }
     const added = untracked
       .split('\n')
@@ -254,7 +282,16 @@ export async function repoState(run: Run, target: Target, pr?: (branch: string) 
       if (!inIndex.has(f.path)) return f
       return { ...f, staged: changedSince.has(f.path) ? 'part' : 'all' }
     }
-    state.uncommitted = [...parseNumstat(tracked).map(stagedOf), ...added]
+    const trackedFiles = parseNumstat(tracked).map(stagedOf)
+    state.uncommitted = [...(trackedW === undefined ? trackedFiles : withoutWhitespace(trackedFiles, parseNumstat(trackedW))), ...added]
+    const listed = [...new Set([...state.committed, ...state.uncommitted].map((f) => f.path))]
+    const marked = await attributeKinds(run, path, listed).catch(() => new Set<string>())
+    for (const files of [state.committed, state.uncommitted]) {
+      for (const f of files) {
+        const kind = generatedKind(f.path) ?? (marked.has(f.path) ? 'generated' : undefined)
+        if (kind) f.generated = kind
+      }
+    }
     if (prStatus) state.pr = prStatus
   } catch (error) {
     state.error = errorText(error instanceof Error ? error.message : String(error), path)
@@ -265,24 +302,34 @@ export async function repoState(run: Run, target: Target, pr?: (branch: string) 
 export type { Group } from './review.ts'
 type Selected = { path: string; group: Group; file: string }
 
-export async function diffOf(run: Run, state: RepoState, group: Group, file: string) {
+// whitespace: leave out changes only in whitespace (git diff -w).
+export async function diffOf(run: Run, state: RepoState, group: Group, file: string, whitespace = false) {
   const { path } = state.target
   const change = state[group].find((f) => f.path === file)
   if (!change) return ''
-  if (change.untracked) return git(run, path, ['diff', '--no-index', '--', '/dev/null', file], [0, 1])
+  const flags = [`-U${DIFF_CONTEXT}`, ...(whitespace ? ['-w'] : [])]
+  if (change.untracked) return git(run, path, ['diff', ...flags, '--no-index', '--', '/dev/null', file], [0, 1])
   // A rename's diff needs both paths, or git sees only a new file.
   const paths = change.from ? [change.from, file] : [file]
-  if (group === 'uncommitted') return git(run, path, ['diff', '--find-renames', 'HEAD', '--', ...paths])
+  if (group === 'uncommitted') return git(run, path, ['diff', ...flags, '--find-renames', 'HEAD', '--', ...paths])
   const forkPoint = (await git(run, path, ['merge-base', state.base!, 'HEAD'])).trim()
-  return git(run, path, ['diff', '--find-renames', forkPoint, 'HEAD', '--', ...paths])
+  return git(run, path, ['diff', ...flags, '--find-renames', forkPoint, 'HEAD', '--', ...paths])
 }
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
 
+const countsOf = (file: FileChange) =>
+  file.binary ? 'binary' : file.untracked ? 'new' : file.whitespace ? 'whitespace only' : `+${file.added} −${file.removed}`
+
+const GENERATED_HINT = 'Its diff starts folded: lock and generated files are rarely worth reading line by line'
+const VIEWED_HINT = 'You marked it viewed. The mark clears if the file changes again'
+
 function fileItem(state: RepoState, group: Group, file: FileChange, selected?: Selected, comments = 0, popup = false): ExtensionListItem {
-  const counts = file.binary ? 'binary' : file.untracked ? 'new' : `+${file.added} −${file.removed}`
+  const counts = countsOf(file)
   const value = { path: state.target.path, group, file: file.path }
   const marks: NonNullable<ExtensionListItem['badges']> = []
+  if (file.viewed) marks.push({ text: '✓ viewed', tone: 'success', hint: VIEWED_HINT })
+  if (file.generated) marks.push({ text: file.generated, tone: 'muted', hint: GENERATED_HINT })
   if (file.staged === 'all') marks.push({ text: 'staged', tone: 'muted', hint: 'Staged for the next commit' })
   if (file.staged === 'part') marks.push({ text: 'partly staged', tone: 'muted', hint: 'Some of its changes are staged for the next commit' })
   if (comments > 0) marks.push({ text: `${comments}`, tone: 'accent', hint: plural(comments, 'comment') })
@@ -320,8 +367,9 @@ export type RepoViewOptions = { comments?: ReviewComment[]; diffKey?: string; po
 
 export const diffKeyOf = (s: Selected) => `${s.path}\n${s.group}\n${s.file}`
 
-// The diff of the file open in a panel, with its comments and the actions to add, edit and delete them.
-export function diffView(selected: Selected, diff: string, comments: ReviewComment[], fill = false): ExtensionView {
+// The diff of the file open in a panel, with its comments and the actions to add, edit and delete them. open: its
+// lines open in the user's editor.
+export function diffView(selected: Selected, diff: string, comments: ReviewComment[], fill = false, open = false): ExtensionView {
   const mine = comments.filter((c) => c.path === selected.path && c.group === selected.group && c.file === selected.file)
   return {
     type: 'diff',
@@ -332,6 +380,17 @@ export function diffView(selected: Selected, diff: string, comments: ReviewComme
     remove: 'uncomment',
     maxLines: DIFF_MAX_LINES,
     ...(fill && { fill }),
+    ...(open && { open: 'edit' }),
+  }
+}
+
+// What a repo with nothing to review says, and what fills it.
+export function noChanges(state: Pick<RepoState, 'base'>): ExtensionView {
+  const since = state.base ? `since ${state.base}, committed or not` : 'since the last commit'
+  return {
+    type: 'empty',
+    title: 'No changes yet',
+    text: `Nothing has changed ${since}. When an agent edits files here, they show up to read, tick off and comment on.`,
   }
 }
 
@@ -359,6 +418,9 @@ function badgesOf(state: RepoState, comments: number): NonNullable<ExtensionList
     if (state.pr.checks) badges.push({ text: `CI ${state.pr.checks}`, tone: CHECK_TONES[state.pr.checks] })
   }
   if (comments) badges.push({ text: plural(comments, 'comment'), tone: 'accent', hint: 'Not sent yet' })
+  const files = [...state.uncommitted.slice(0, FILES_MAX), ...state.committed.slice(0, FILES_MAX)]
+  const viewed = files.filter((f) => f.viewed).length
+  if (viewed) badges.push({ text: `${viewed} of ${files.length} viewed`, tone: viewed === files.length ? 'success' : 'muted', hint: VIEWED_HINT })
   return badges
 }
 
@@ -391,7 +453,7 @@ export function repoView(state: RepoState, selected?: Selected, diff?: Diff, opt
   }
   group('uncommitted', 'Uncommitted', state.uncommitted)
   group('committed', `Committed since ${state.base}`, state.committed)
-  if (!state.uncommitted.length && !state.committed.length) children.push({ type: 'empty', text: 'No changes' })
+  if (!state.uncommitted.length && !state.committed.length) children.push(noChanges(state))
   return { type: 'section', title, hint, badges: badgesOf(state, comments.length), children }
 }
 
@@ -442,6 +504,8 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
   // Per chat, its running shell commands and edits, and when its tab was last drawn for one.
   const writing = new Map<string, Set<string>>()
   const live = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>()
+  // Per panel, the lock and generated files the user unfolded, by diffKeyOf.
+  const unfolded = new Map<string, Set<string>>()
 
   const prFor = (run: Run, path: string) => async (branch: string) => {
     const key = `${path}\n${branch}`
@@ -524,8 +588,10 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
 
   const keyOf = (chatId: string, panel: string) => `${chatId}\n${panel}`
 
-  const readDiff = (host: ExtensionHost, state: RepoState, pick: Selected): Promise<Diff> =>
-    diffOf(host.run, state, pick.group, pick.file).catch((e) => ({
+  const hidesWhitespace = (host: ExtensionHost, chatId: string) => host.spaceValues(chatId).hideWhitespace === true
+
+  const readDiff = (host: ExtensionHost, state: RepoState, pick: Selected, whitespace = false): Promise<Diff> =>
+    diffOf(host.run, state, pick.group, pick.file, whitespace).catch((e) => ({
       error: `Couldn’t read the diff: ${errorText(String(e?.message ?? e), state.target.path)}`,
     }))
 
@@ -534,10 +600,15 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
   const panelState = async (host: ExtensionHost, chat: ChatDetail, panel: string) => {
     const key = keyOf(chat.id, panel)
     const targets = targetsOf(host, chat.id)
+    const whitespace = hidesWhitespace(host, chat.id)
     const kept = reuse.delete(key) ? shownStates.get(key) : undefined
     const same = kept?.length === targets.length && kept.every((s, i) => s.target.path === targets[i]!.path)
-    const states = kept && same ? kept : await Promise.all(targets.map((t) => repoState(host.run, t, prFor(host.run, t.path))))
+    const states = kept && same ? kept : await Promise.all(targets.map((t) => repoState(host.run, t, prFor(host.run, t.path), { whitespace })))
     shownStates.set(key, states)
+    const storage = storageOf(host, chat.id)
+    const viewed = storage ? loadViewed(storage) : {}
+    for (const state of states) [...state.uncommitted, ...state.committed].forEach((f) => delete f.viewed)
+    if (storage && Object.keys(viewed).length) await markViewed(host, storage, viewed, states)
     let pick = selected.get(key)
     const picked = pick && states.find((s) => s.target.path === pick!.path)
     // A file that left its group (committed, reverted, its checkout gone) closes.
@@ -545,10 +616,35 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
       selected.delete(key)
       pick = undefined
     }
-    const diff = picked && pick ? await readDiff(host, picked, pick) : undefined
+    const diff = picked && pick && !folded(key, picked, pick) ? await readDiff(host, picked, pick, whitespace) : undefined
     if (pick && typeof diff === 'string') shownDiffs.set(key, { selected: pick, text: diff })
     else shownDiffs.delete(key)
-    return { states, pick, picked: pick ? picked : undefined, diff }
+    return { states, pick, picked: pick ? picked : undefined, diff, whitespace }
+  }
+
+  // A lock or generated file stays folded in a panel until the user opens it there.
+  const folded = (key: string, state: RepoState, pick: Selected) =>
+    !!state[pick.group].find((f) => f.path === pick.file)?.generated && !unfolded.get(key)?.has(diffKeyOf(pick))
+
+  // Marks the files the user ticked viewed, and drops the ticks of files that changed since.
+  const markViewed = async (host: ExtensionHost, storage: ExtensionStorage, viewed: Record<string, string>, states: RepoState[]) => {
+    let dropped = false
+    for (const state of states) {
+      for (const group of ['uncommitted', 'committed'] as const) {
+        const ticked = state[group].filter((f) => viewed[viewKey(state.target.path, group, f.path)] !== undefined)
+        if (!ticked.length) continue
+        const now = await fingerprints(host.run, state.target.path, group, ticked.map((f) => f.path)).catch(() => new Map<string, string>())
+        for (const f of ticked) {
+          const id = viewKey(state.target.path, group, f.path)
+          if (now.get(f.path) === viewed[id]) f.viewed = true
+          else {
+            delete viewed[id]
+            dropped = true
+          }
+        }
+      }
+    }
+    if (dropped) saveViewed(storage, viewed)
   }
 
   // Comments live in the space's folder, so the space and its workers' tabs share them.
@@ -597,8 +693,85 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     }
   }
 
+  // The file as it is on disk, if it's still there: what Open in editor opens.
+  const onDisk = (pick: Selected) => {
+    const path = join(pick.path, pick.file)
+    return existsSync(path) ? path : undefined
+  }
+
+  // The open file's name, with its Viewed tick and Open in editor.
+  const fileHeader = (pick: Selected, state: RepoState, change: FileChange): ExtensionView => ({
+    type: 'row',
+    justify: 'between',
+    children: [
+      {
+        type: 'text',
+        text: change.from ? `${change.from} → ${pick.file}` : pick.file,
+        mono: true,
+        hint: `${state.target.label ?? basename(state.target.folder)} · ${pick.group}`,
+      },
+      {
+        type: 'row',
+        justify: 'end',
+        children: [
+          {
+            type: 'button',
+            label: change.viewed ? '✓ Viewed' : 'Mark as viewed',
+            variant: change.viewed ? 'normal' : 'ghost',
+            action: { name: 'viewed', value: { ...pick } },
+            hint: change.viewed ? 'Viewed. Click to mark it not viewed' : 'Tick it off. The mark clears if the file changes again',
+          },
+          ...(onDisk(pick)
+            ? [
+                {
+                  type: 'button',
+                  label: 'Open in editor',
+                  variant: 'ghost',
+                  action: { name: 'edit', value: { ...pick } },
+                  hint: 'Open the file in your editor. To open it at a line, click the line’s number, or press O on it',
+                } satisfies ExtensionView,
+              ]
+            : []),
+        ],
+      },
+    ],
+  })
+
+  const pickOf = (value: unknown): Selected | undefined => {
+    const { path, group, file } = (value ?? {}) as { path?: unknown; group?: unknown; file?: unknown }
+    if (typeof path !== 'string' || typeof file !== 'string' || (group !== 'uncommitted' && group !== 'committed')) return undefined
+    return { path, group, file }
+  }
+
   const panelAction = async (action: ExtensionAction, chat: ChatDetail, { host, values }: ExtensionContext, panel: string) => {
     const key = keyOf(chat.id, panel)
+    if (action.name === 'unfold') {
+      const pick = pickOf(action.value)
+      if (!pick) return
+      unfolded.set(key, (unfolded.get(key) ?? new Set()).add(diffKeyOf(pick)))
+      reuse.add(key)
+      host.refresh(chat.id)
+      return
+    }
+    if (action.name === 'edit') {
+      const pick = pickOf(action.value) ?? selected.get(key)
+      if (!pick) return
+      const line = Number((action.value as { line?: unknown } | null)?.line)
+      await host.openInEditor(chat.id, join(pick.path, pick.file), Number.isInteger(line) && line > 0 ? line : undefined)
+      return
+    }
+    if (action.name === 'viewed') {
+      const pick = pickOf(action.value)
+      const storage = storageOf(host, chat.id)
+      if (!pick || !storage) return
+      const viewed = loadViewed(storage)
+      const id = viewKey(pick.path, pick.group, pick.file)
+      if (viewed[id] !== undefined) delete viewed[id]
+      else viewed[id] = (await fingerprints(host.run, pick.path, pick.group, [pick.file])).get(pick.file) ?? 'gone'
+      saveViewed(storage, viewed)
+      redrawSpace(host, chat.id)
+      return
+    }
     if (action.name === 'refresh') {
       forget(host, chat.id)
       if (cleansUp(values)) await sweep(host, chat)
@@ -714,6 +887,15 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         default: true,
       },
     ],
+    spaceSettings: [
+      {
+        key: 'hideWhitespace',
+        label: 'Hide whitespace changes',
+        description: 'Changes leave out lines whose only change is whitespace, as git diff -w does.',
+        type: 'boolean',
+        default: false,
+      },
+    ],
     panels: [
       {
         id: PANEL,
@@ -767,20 +949,22 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         placement: 'popup',
         shown: (chat, { host }) => chat.keepsContext && targetsOf(host, chat.id).length > 0,
         async render(chat, { host }) {
-          let { states, pick, picked, diff } = await panelState(host, chat, REVIEW)
-          // The pop-out always shows a file when there is one: the first of the repo it was opened for, else of any.
+          let { states, pick, picked, diff, whitespace } = await panelState(host, chat, REVIEW)
+          const key = keyOf(chat.id, REVIEW)
+          // The pop-out always shows a file when there is one: the first worth reading, else the first of any.
           if (!pick) {
-            const first = states.flatMap((s) =>
+            const files = states.flatMap((s) =>
               (['uncommitted', 'committed'] as const).flatMap((group) =>
-                s[group].slice(0, 1).map((f) => ({ state: s, pick: { path: s.target.path, group, file: f.path } })),
+                s[group].map((f) => ({ state: s, change: f, pick: { path: s.target.path, group, file: f.path } })),
               ),
-            )[0]
+            )
+            const first = files.find((f) => !f.change.generated) ?? files[0]
             if (first) {
               pick = first.pick
               picked = first.state
-              selected.set(keyOf(chat.id, REVIEW), pick)
-              diff = await readDiff(host, picked, pick)
-              if (typeof diff === 'string') shownDiffs.set(keyOf(chat.id, REVIEW), { selected: pick, text: diff })
+              selected.set(key, pick)
+              diff = folded(key, picked, pick) ? undefined : await readDiff(host, picked, pick, whitespace)
+              if (typeof diff === 'string') shownDiffs.set(key, { selected: pick, text: diff })
             }
           }
           const comments = commentsFor(host, chat.id, states)
@@ -795,29 +979,41 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
                   { type: 'button', label: 'Refresh', variant: 'ghost', action: { name: 'refresh' }, hint: 'Look at git and the pull requests again' },
                 ],
               },
+              {
+                type: 'switch',
+                setting: 'hideWhitespace',
+                hint: 'Leave out lines whose only change is spaces, tabs or line breaks (git diff -w). Kept for this space.',
+              },
               ...states.map((s) => repoView(s, pick, undefined, { comments })),
             ],
           }
+          const change = pick && picked ? picked[pick.group].find((f) => f.path === pick.file) : undefined
           const main: ExtensionView =
-            pick && picked
+            pick && picked && change
               ? {
                   type: 'stack',
                   gap: 'tight',
                   children: [
-                    {
-                      type: 'text',
-                      text: ((from) => (from ? `${from} → ${pick.file}` : pick.file))(picked[pick.group].find((f) => f.path === pick.file)?.from),
-                      mono: true,
-                      hint: `${picked.target.label ?? basename(picked.target.folder)} · ${pick.group}`,
-                    },
-                    typeof diff === 'object'
-                      ? { type: 'text', text: diff.error, tone: 'error', small: true }
-                      : diff?.trim()
-                        ? diffView(pick, diff, comments, true)
-                        : { type: 'empty', text: 'No diff' },
+                    fileHeader(pick, picked, change),
+                    folded(key, picked, pick)
+                      ? {
+                          type: 'empty',
+                          title: `Folded: ${change.generated}`,
+                          text: `${countsOf(change)} lines. Lock and generated files are rarely worth reading line by line.`,
+                          action: { type: 'button', label: 'Show diff', action: { name: 'unfold', value: { ...pick } } },
+                        }
+                      : typeof diff === 'object'
+                        ? { type: 'text', text: diff.error, tone: 'error', small: true }
+                        : diff?.trim()
+                          ? diffView(pick, diff, comments, true, !!onDisk(pick))
+                          : change.whitespace
+                            ? { type: 'empty', text: 'Only whitespace changed in this file, and whitespace changes are hidden.' }
+                            : { type: 'empty', text: 'No diff' },
                   ],
                 }
-              : { type: 'empty', text: 'No changes' }
+              : states[0]
+                ? noChanges(states[0])
+                : { type: 'empty', text: 'No changes' }
           return { type: 'split', side, main }
         },
         async onAction(action, chat, context) {
@@ -867,6 +1063,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     onChatRemoved(chat) {
       for (const panel of [PANEL, REVIEW]) {
         const key = keyOf(chat.id, panel)
+        unfolded.delete(key)
         selected.delete(key)
         shownStates.delete(key)
         shownDiffs.delete(key)

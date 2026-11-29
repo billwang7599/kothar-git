@@ -249,7 +249,7 @@ describe('the Changes tab', () => {
     const t = await start()
     const id = t.create('Repo', [repo()])
     const view = await t.panel(id)
-    expect(textOf(view)).toEqual(['Refresh', expect.any(String), 'main', 'No changes'])
+    expect(textOf(view)).toEqual(['Refresh', expect.any(String), 'main', expect.stringContaining('Nothing has changed since the last commit')])
   })
 })
 
@@ -273,7 +273,7 @@ describe('the Changes tab, polished', () => {
     await t.panel(id, { action: { name: 'refresh' } })
     const after = await t.panel(id, undefined, REVIEW)
     expect(textOf(after).some((text) => text.startsWith('diff --git'))).toBe(false)
-    expect(textOf(after)).toContain('No changes')
+    expect(textOf(after).some((text) => text.startsWith('Nothing has changed'))).toBe(true)
   })
 })
 
