@@ -164,6 +164,7 @@ describe('the Changes tab', () => {
     const id = t.create('Repo', [dir])
     expect(textOf(await t.panel(id))).toEqual([
       'Pop out',
+      'Run checks',
       'Refresh',
       basename(dir),
       'main',
@@ -193,6 +194,7 @@ describe('the Changes tab', () => {
     const view = await t.panel(id)
     expect(textOf(view)).toEqual([
       'Pop out',
+      'Run checks',
       'Refresh',
       basename(dir),
       branch,
@@ -249,7 +251,7 @@ describe('the Changes tab', () => {
     const t = await start()
     const id = t.create('Repo', [repo()])
     const view = await t.panel(id)
-    expect(textOf(view)).toEqual(['Refresh', expect.any(String), 'main', expect.stringContaining('Nothing has changed since the last commit')])
+    expect(textOf(view)).toEqual(['Run checks', 'Refresh', expect.any(String), 'main', expect.stringContaining('Nothing has changed since the last commit')])
   })
 })
 

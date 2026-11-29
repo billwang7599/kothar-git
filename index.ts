@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import type {
   ChatDetail,
@@ -6,6 +6,7 @@ import type {
   Extension,
   ExtensionAction,
   ExtensionContext,
+  ExtensionDiffAnnotation,
   ExtensionHost,
   ExtensionListItem,
   ExtensionStorage,
@@ -13,7 +14,20 @@ import type {
   ExtensionValues,
   ExtensionView,
 } from '@kothar/extension-api'
+import {
+  countText,
+  customCommands,
+  loadChecks,
+  planTools,
+  runChecks,
+  saveChecks,
+  treeFingerprint,
+  type CheckResults,
+  type Problem,
+  type ToolOutcome,
+} from './checks.ts'
 import { cleanupCheckout, cleanupStrayWorktrees } from './cleanup.ts'
+import { annotationsOf, checksView, elsewhereView, fileProblemsView, problemComment, splitProblems, toneOf, type RepoChecks } from './problems.ts'
 import { attributeKinds, DIFF_CONTEXT, fingerprints, generatedKind, loadViewed, saveViewed, viewKey } from './less-noise.ts'
 import {
   anchorOf,
@@ -324,10 +338,11 @@ const countsOf = (file: FileChange) =>
 const GENERATED_HINT = 'Its diff starts folded: lock and generated files are rarely worth reading line by line'
 const VIEWED_HINT = 'You marked it viewed. The mark clears if the file changes again'
 
-function fileItem(state: RepoState, group: Group, file: FileChange, selected?: Selected, comments = 0, popup = false): ExtensionListItem {
+function fileItem(state: RepoState, group: Group, file: FileChange, selected?: Selected, comments = 0, popup = false, problems: Pick<Problem, 'severity'>[] = []): ExtensionListItem {
   const counts = countsOf(file)
   const value = { path: state.target.path, group, file: file.path }
   const marks: NonNullable<ExtensionListItem['badges']> = []
+  if (problems.length) marks.push({ text: countText(problems), tone: toneOf(problems), hint: 'Problems the checks found in this file' })
   if (file.viewed) marks.push({ text: '✓ viewed', tone: 'success', hint: VIEWED_HINT })
   if (file.generated) marks.push({ text: file.generated, tone: 'muted', hint: GENERATED_HINT })
   if (file.staged === 'all') marks.push({ text: 'staged', tone: 'muted', hint: 'Staged for the next commit' })
@@ -363,13 +378,15 @@ const CHECK_TONES: Record<NonNullable<PrStatus['checks']>, ExtensionTone> = {
 export type Diff = string | { error: string }
 
 // popup: file rows open their diffs in the pop-out rather than below them.
-export type RepoViewOptions = { comments?: ReviewComment[]; diffKey?: string; popup?: boolean }
+// checks: the repo's check results and run, for counts, the run's lines and problems in files the change didn't touch.
+export type RepoViewOptions = { comments?: ReviewComment[]; diffKey?: string; popup?: boolean; checks?: RepoChecks }
 
 export const diffKeyOf = (s: Selected) => `${s.path}\n${s.group}\n${s.file}`
 
 // The diff of the file open in a panel, with its comments and the actions to add, edit and delete them. open: its
 // lines open in the user's editor.
-export function diffView(selected: Selected, diff: string, comments: ReviewComment[], fill = false, open = false): ExtensionView {
+// annotations: the file's problems, drawn under their lines.
+export function diffView(selected: Selected, diff: string, comments: ReviewComment[], fill = false, open = false, annotations?: ExtensionDiffAnnotation[]): ExtensionView {
   const mine = comments.filter((c) => c.path === selected.path && c.group === selected.group && c.file === selected.file)
   return {
     type: 'diff',
@@ -381,6 +398,11 @@ export function diffView(selected: Selected, diff: string, comments: ReviewComme
     maxLines: DIFF_MAX_LINES,
     ...(fill && { fill }),
     ...(open && { open: 'edit' }),
+    ...(annotations && {
+      annotations,
+      annotationButton: { label: 'Comment', action: 'problem-comment', hint: 'Add it to your review comments on this line, to send with the rest' },
+      jump: 'jump',
+    }),
   }
 }
 
@@ -395,7 +417,7 @@ export function noChanges(state: Pick<RepoState, 'base'>): ExtensionView {
 }
 
 // A repo's header: its branch, where it stands against its upstream, and its pull request and CI.
-function badgesOf(state: RepoState, comments: number): NonNullable<ExtensionListItem['badges']> {
+function badgesOf(state: RepoState, comments: number, problems: Pick<Problem, 'severity'>[] = []): NonNullable<ExtensionListItem['badges']> {
   const { target } = state
   const badges: NonNullable<ExtensionListItem['badges']> = []
   if (state.detached) {
@@ -418,6 +440,7 @@ function badgesOf(state: RepoState, comments: number): NonNullable<ExtensionList
     if (state.pr.checks) badges.push({ text: `CI ${state.pr.checks}`, tone: CHECK_TONES[state.pr.checks] })
   }
   if (comments) badges.push({ text: plural(comments, 'comment'), tone: 'accent', hint: 'Not sent yet' })
+  if (problems.length) badges.push({ text: countText(problems), tone: toneOf(problems), hint: 'Problems the checks found in this repo' })
   const files = [...state.uncommitted.slice(0, FILES_MAX), ...state.committed.slice(0, FILES_MAX)]
   const viewed = files.filter((f) => f.viewed).length
   if (viewed) badges.push({ text: `${viewed} of ${files.length} viewed`, tone: viewed === files.length ? 'success' : 'muted', hint: VIEWED_HINT })
@@ -434,12 +457,18 @@ export function repoView(state: RepoState, selected?: Selected, diff?: Diff, opt
   const comments = (options.comments ?? []).filter((c) => c.path === target.path)
   const children: ExtensionView[] = []
   if (state.pr) children.push({ type: 'link', text: `#${state.pr.number} ${state.pr.title}`, url: state.pr.url })
+  const checks = options.checks ?? {}
+  const changed = new Set([...state.uncommitted, ...state.committed].map((f) => f.path))
+  const { byFile, elsewhere } = splitProblems(checks.progress ? undefined : checks.results, changed)
+  const inChanged = [...byFile.values()].reduce((n, list) => n + list.length, 0)
+  children.push(...checksView(target.path, checks, inChanged))
   const group = (name: Group, heading: string, files: FileChange[]) => {
     if (!files.length) return
     children.push({ type: 'text', text: heading, tone: 'muted', small: true })
     const shown = files.slice(0, FILES_MAX)
     const count = (file: string) => comments.filter((c) => c.group === name && c.file === file).length
-    children.push({ type: 'list', label: heading, items: shown.map((f) => fileItem(state, name, f, selected, count(f.path), options.popup)) })
+    const problemsIn = (file: string) => (byFile.get(file) ?? []).map((p) => p.problem)
+    children.push({ type: 'list', label: heading, items: shown.map((f) => fileItem(state, name, f, selected, count(f.path), options.popup, problemsIn(f.path))) })
     if (files.length > shown.length) {
       children.push({ type: 'text', text: `and ${plural(files.length - shown.length, 'more file')}`, tone: 'muted', small: true })
     }
@@ -454,7 +483,9 @@ export function repoView(state: RepoState, selected?: Selected, diff?: Diff, opt
   group('uncommitted', 'Uncommitted', state.uncommitted)
   group('committed', `Committed since ${state.base}`, state.committed)
   if (!state.uncommitted.length && !state.committed.length) children.push(noChanges(state))
-  return { type: 'section', title, hint, badges: badgesOf(state, comments.length), children }
+  children.push(...elsewhereView(target.path, elsewhere, checks.stale))
+  const all = checks.progress ? [] : (checks.results?.problems ?? [])
+  return { type: 'section', title, hint, badges: badgesOf(state, comments.length, all), children }
 }
 
 // path → numstat line, and HEAD: enough to tell which files a turn touched.
@@ -506,6 +537,147 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
   const live = new Map<string, { at: number; timer?: ReturnType<typeof setTimeout> }>()
   // Per panel, the lock and generated files the user unfolded, by diffKeyOf.
   const unfolded = new Map<string, Set<string>>()
+  // Per space, its checks running: each repo's tools' progress, and how to stop them all.
+  const checkRuns = new Map<string, { stop: () => void; progress: Map<string, RepoChecks['progress']>; names: Map<string, string[]> }>()
+  // Comments deleted lately, by id, with where they stood, so Undo can put one back.
+  const removed = new Map<string, { comment: ReviewComment; index: number }>()
+
+  const spaceIdOf = (host: ExtensionHost, chatId: string) => host.space(chatId)?.id
+
+  // Draws every panel of the space again from what they last showed, without reading git: for a run's progress.
+  const redrawChecks = (host: ExtensionHost, chatId: string) => redrawSpace(host, chatId)
+
+  // Runs the checks of every repo the chat's panels show (or only path's), one repo after another. Results go to the
+  // space's storage as each repo finishes; Stop ends the run with what it has.
+  const startChecks = (host: ExtensionHost, chatId: string, values: ExtensionValues, only?: string) => {
+    const spaceId = spaceIdOf(host, chatId)
+    const storage = storageOf(host, chatId)
+    if (!spaceId || !storage || checkRuns.has(spaceId)) return
+    const targets = targetsOf(host, chatId).filter((t) => only === undefined || t.path === only)
+    const custom = customCommands(values.checkCommands)
+    const plans = targets.map((t) => ({ target: t, ...planTools(t.path, custom) }))
+    let current: { stop: () => void } | undefined
+    let stopped = false
+    const run = {
+      stop: () => {
+        stopped = true
+        current?.stop()
+      },
+      progress: new Map(plans.map((p) => [p.target.path, p.tools.map(() => undefined)] as [string, RepoChecks['progress']])),
+      names: new Map(plans.map((p) => [p.target.path, p.tools.map((t) => t.name)])),
+    }
+    checkRuns.set(spaceId, run)
+    redrawChecks(host, chatId)
+    void (async () => {
+      try {
+        for (const plan of plans) {
+          const path = plan.target.path
+          const tree = await treeFingerprint(host.run, path).catch(() => undefined)
+          let results: CheckResults
+          if (stopped) {
+            results = { at: host.now().toISOString(), tools: plan.tools.map((t): ToolOutcome => ({ name: t.name, state: 'stopped' })), problems: [], more: 0 }
+          } else {
+            const running = runChecks({
+              spawn: host.spawn,
+              root: path,
+              tools: plan.tools,
+              skipped: plan.skipped,
+              chat: spaceId,
+              now: () => host.now(),
+              onProgress: (outcomes) => {
+                run.progress.set(path, [...outcomes])
+                redrawChecks(host, chatId)
+              },
+            })
+            current = running
+            results = { ...(await running.done), ...(tree && { tree }) }
+            current = undefined
+          }
+          const saved = loadChecks(storage)
+          saved[path] = results
+          saveChecks(storage, saved)
+          run.progress.delete(path)
+        }
+      } catch (error) {
+        host.error(`Checks stopped: ${error instanceof Error ? error.message : String(error)}`)
+      } finally {
+        checkRuns.delete(spaceId)
+        if (host.chat(chatId)) redrawChecks(host, chatId)
+      }
+    })()
+  }
+
+  // Each repo's checks as the panels show them: its run in progress, else its saved results. stale marks results the
+  // files changed since; it reads git only for repos that have results.
+  const checksFor = (host: ExtensionHost, chatId: string, states: RepoState[]) => {
+    const spaceId = spaceIdOf(host, chatId)
+    const storage = storageOf(host, chatId)
+    const saved = storage ? loadChecks(storage) : {}
+    const run = spaceId ? checkRuns.get(spaceId) : undefined
+    const checks = new Map<string, RepoChecks>()
+    for (const s of states) {
+      const path = s.target.path
+      const progress = run?.progress.get(path)
+      const results = saved[path]
+      checks.set(path, { ...(results && { results }), ...(progress && { progress, names: run!.names.get(path) ?? [] }) })
+    }
+    const stale = async () => {
+      await Promise.all(
+        [...checks].map(async ([path, c]) => {
+          if (c.progress || c.results?.tree === undefined) return
+          if ((await treeFingerprint(host.run, path).catch(() => undefined)) !== c.results.tree) c.stale = true
+        }),
+      )
+    }
+    const needsGit = [...checks.values()].some((c) => !c.progress && c.results?.tree !== undefined)
+    return { checks, running: !!run, stale: needsGit ? stale : undefined }
+  }
+  const checksNow = async (host: ExtensionHost, chatId: string, states: RepoState[]) => {
+    const found = checksFor(host, chatId, states)
+    if (found.stale) await found.stale()
+    return found
+  }
+
+  const checksButton = (running: boolean): ExtensionView =>
+    running
+      ? { type: 'button', label: 'Stop checks', variant: 'ghost', action: { name: 'stop-checks' }, hint: 'Stop the checks running now. What they found so far is kept.' }
+      : {
+          type: 'button',
+          label: 'Run checks',
+          variant: 'ghost',
+          action: { name: 'checks' },
+          hint: 'Run the repo’s own linters and type checkers (ESLint, Biome, tsc, Ruff, mypy, Pyright, clippy, go vet, and your custom commands) and show their problems on the diff',
+        }
+
+  // Problems become review comments on their lines: one (by its index), a file's, or every changed file's of a repo.
+  const commentProblems = async (host: ExtensionHost, chatId: string, key: string, path: string, pickProblem: (p: Problem, index: number) => boolean) => {
+    const storage = storageOf(host, chatId)
+    const state = shownStates.get(key)?.find((s) => s.target.path === path)
+    const results = storage ? loadChecks(storage)[path] : undefined
+    if (!storage || !state || !results) return
+    const comments = loadComments(storage)
+    const have = new Set(comments.map((c) => c.id))
+    const diffs = new Map<string, ReturnType<typeof diffRows>>()
+    for (const [index, p] of results.problems.entries()) {
+      if (!pickProblem(p, index)) continue
+      const group: Group | undefined = state.uncommitted.some((f) => f.path === p.file) ? 'uncommitted' : state.committed.some((f) => f.path === p.file) ? 'committed' : undefined
+      if (!group) continue
+      if (!diffs.has(`${group}:${p.file}`)) {
+        const text = await diffOf(host.run, state, group, p.file).catch(() => '')
+        diffs.set(`${group}:${p.file}`, diffRows(text))
+      }
+      let lines: string[] = []
+      try {
+        lines = readFileSync(join(path, p.file), 'utf8').split('\n')
+      } catch {}
+      const comment = problemComment({ path, group }, p, diffs.get(`${group}:${p.file}`)!, lines, host.now().toISOString())
+      if (have.has(comment.id)) continue
+      have.add(comment.id)
+      comments.push(comment)
+    }
+    saveComments(storage, comments)
+    redrawSpace(host, chatId)
+  }
 
   const prFor = (run: Run, path: string) => async (branch: string) => {
     const key = `${path}\n${branch}`
@@ -700,7 +872,8 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
   }
 
   // The open file's name, with its Viewed tick and Open in editor.
-  const fileHeader = (pick: Selected, state: RepoState, change: FileChange): ExtensionView => ({
+  // problems: how many the checks found in the file, offered as comments.
+  const fileHeader = (pick: Selected, state: RepoState, change: FileChange, problems = 0): ExtensionView => ({
     type: 'row',
     justify: 'between',
     children: [
@@ -714,6 +887,17 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         type: 'row',
         justify: 'end',
         children: [
+          ...(problems
+            ? [
+                {
+                  type: 'button',
+                  label: problems === 1 ? 'Comment on the problem' : `Comment on all ${problems}`,
+                  variant: 'ghost',
+                  action: { name: 'problems-comment', value: { path: pick.path, file: pick.file } },
+                  hint: 'Make this file’s problems review comments on their lines. Send then sends them with the rest.',
+                } satisfies ExtensionView,
+              ]
+            : []),
           {
             type: 'button',
             label: change.viewed ? '✓ Viewed' : 'Mark as viewed',
@@ -745,6 +929,56 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
 
   const panelAction = async (action: ExtensionAction, chat: ChatDetail, { host, values }: ExtensionContext, panel: string) => {
     const key = keyOf(chat.id, panel)
+    if (action.name === 'checks') {
+      const only = (action.value as { path?: unknown } | null)?.path
+      startChecks(host, chat.id, values, typeof only === 'string' ? only : undefined)
+      return
+    }
+    if (action.name === 'stop-checks') {
+      const spaceId = spaceIdOf(host, chat.id)
+      if (spaceId) checkRuns.get(spaceId)?.stop()
+      return
+    }
+    if (action.name === 'open-problem') {
+      const { path, file, line } = (action.value ?? {}) as { path?: unknown; file?: unknown; line?: unknown }
+      if (typeof path !== 'string' || typeof file !== 'string') return
+      await host.openInEditor(chat.id, join(path, file), typeof line === 'number' && line > 0 ? line : undefined)
+      return
+    }
+    if (action.name === 'problems-comment') {
+      const { path, file } = (action.value ?? {}) as { path?: unknown; file?: unknown }
+      if (typeof path !== 'string') return
+      await commentProblems(host, chat.id, key, path, (p) => file === undefined || p.file === file)
+      return
+    }
+    if (action.name === 'problem-comment') {
+      const pick = selected.get(key)
+      const index = Number(action.value)
+      if (!pick || !Number.isInteger(index)) return
+      await commentProblems(host, chat.id, key, pick.path, (_, i) => i === index)
+      return
+    }
+    if (action.name === 'jump') {
+      const by = (action.value as { by?: unknown } | null)?.by === -1 ? -1 : 1
+      const storage = storageOf(host, chat.id)
+      const states = shownStates.get(key) ?? []
+      if (!storage) return
+      const { checks } = await checksNow(host, chat.id, states)
+      const files = states.flatMap((s) => {
+        const c = checks.get(s.target.path)
+        if (!c?.results || c.stale) return []
+        const with_ = new Set(c.results.problems.map((p) => p.file))
+        return (['uncommitted', 'committed'] as const).flatMap((group) => s[group].filter((f) => with_.has(f.path)).map((f) => ({ path: s.target.path, group, file: f.path })))
+      })
+      const open = selected.get(key)
+      const at = files.findIndex((f) => open && f.path === open.path && f.group === open.group && f.file === open.file)
+      const next = files[at < 0 ? (by === 1 ? 0 : files.length - 1) : at + by]
+      if (!next) return
+      selected.set(key, next)
+      reuse.add(key)
+      host.refresh(chat.id)
+      return
+    }
     if (action.name === 'unfold') {
       const pick = pickOf(action.value)
       if (!pick) return
@@ -828,8 +1062,12 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
       const comments = loadComments(storage)
       if (typeof value?.id === 'string') {
         const found = comments.find((c) => c.id === value.id)
-        if (!found) return
-        found.text = text
+        const gone = removed.get(value.id)
+        if (!found && gone) {
+          comments.splice(Math.min(gone.index, comments.length), 0, { ...gone.comment, text })
+          removed.delete(value.id)
+        } else if (!found) return
+        else found.text = text
       } else {
         const shown = shownDiffs.get(key)
         if (!shown) throw new Error('That diff isn’t open any more')
@@ -844,8 +1082,11 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     }
     if (action.name === 'uncomment') {
       const comments = loadComments(storage)
-      const left = comments.filter((c) => c.id !== action.value)
-      if (left.length === comments.length) return
+      const index = comments.findIndex((c) => c.id === action.value)
+      if (index < 0) return
+      removed.set(comments[index]!.id, { comment: comments[index]!, index })
+      if (removed.size > 20) removed.delete(removed.keys().next().value!)
+      const left = comments.filter((_, i) => i !== index)
       saveComments(storage, left)
       redrawSpace(host, chat.id)
       return
@@ -886,6 +1127,23 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         type: 'boolean',
         default: true,
       },
+      {
+        key: 'checkCommands',
+        label: 'Custom check commands',
+        description:
+          'Run checks also runs these, one per line, with sh in the repo’s root. Any path:line:col or path:line in what ' +
+          'they print becomes a problem on that line, such as from npm run lint or make check.',
+        type: 'text',
+        default: '',
+        rows: 3,
+      },
+      {
+        key: 'checkAfterTurn',
+        label: 'Run checks after each turn',
+        description: 'After a turn that changed files, Changes runs the checks by itself, as its Run checks button does.',
+        type: 'boolean',
+        default: false,
+      },
     ],
     spaceSettings: [
       {
@@ -905,6 +1163,9 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         async render(chat, { host }) {
           const { states } = await panelState(host, chat, PANEL)
           const comments = commentsFor(host, chat.id, states)
+          const found = checksFor(host, chat.id, states)
+          if (found.stale) await found.stale()
+          const { checks, running } = found
           const changed = states.some((s) => s.uncommitted.length || s.committed.length)
           const top: ExtensionView[] = [
             ...sendButton(comments.length),
@@ -920,6 +1181,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
                   } satisfies ExtensionView,
                 ]
               : []),
+            checksButton(running),
             {
               type: 'button',
               label: 'Refresh',
@@ -934,7 +1196,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
             children: [
               { type: 'row', justify: 'end', children: top },
               // One line a file; a diff opens in the pop-out.
-              ...states.map((s) => repoView(s, undefined, undefined, { comments, popup: true })),
+              ...states.map((s) => repoView(s, undefined, undefined, { comments, popup: true, checks: checks.get(s.target.path) })),
             ],
           }
         },
@@ -968,6 +1230,9 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
             }
           }
           const comments = commentsFor(host, chat.id, states)
+          const found = checksFor(host, chat.id, states)
+          if (found.stale) await found.stale()
+          const { checks, running } = found
           const side: ExtensionView = {
             type: 'stack',
             gap: 'normal',
@@ -976,6 +1241,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
                 type: 'row',
                 children: [
                   ...sendButton(comments.length),
+                  checksButton(running),
                   { type: 'button', label: 'Refresh', variant: 'ghost', action: { name: 'refresh' }, hint: 'Look at git and the pull requests again' },
                 ],
               },
@@ -984,17 +1250,23 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
                 setting: 'hideWhitespace',
                 hint: 'Leave out lines whose only change is spaces, tabs or line breaks (git diff -w). Kept for this space.',
               },
-              ...states.map((s) => repoView(s, pick, undefined, { comments })),
+              ...states.map((s) => repoView(s, pick, undefined, { comments, checks: checks.get(s.target.path) })),
             ],
           }
           const change = pick && picked ? picked[pick.group].find((f) => f.path === pick.file) : undefined
+          const fileChecks = pick ? checks.get(pick.path) : undefined
+          const fileProblems =
+            pick && fileChecks?.results && !fileChecks.progress
+              ? fileChecks.results.problems.map((problem, index) => ({ problem, index })).filter((p) => p.problem.file === pick!.file)
+              : []
+          const annotations = fileChecks?.results && !fileChecks.progress && !fileChecks.stale ? annotationsOf(fileProblems) : undefined
           const main: ExtensionView =
             pick && picked && change
               ? {
                   type: 'stack',
                   gap: 'tight',
                   children: [
-                    fileHeader(pick, picked, change),
+                    fileHeader(pick, picked, change, fileChecks?.stale ? 0 : fileProblems.length),
                     folded(key, picked, pick)
                       ? {
                           type: 'empty',
@@ -1005,10 +1277,11 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
                       : typeof diff === 'object'
                         ? { type: 'text', text: diff.error, tone: 'error', small: true }
                         : diff?.trim()
-                          ? diffView(pick, diff, comments, true, !!onDisk(pick))
+                          ? diffView(pick, diff, comments, true, !!onDisk(pick), annotations)
                           : change.whitespace
                             ? { type: 'empty', text: 'Only whitespace changed in this file, and whitespace changes are hidden.' }
                             : { type: 'empty', text: 'No diff' },
+                    ...(fileChecks?.stale ? fileProblemsView(fileProblems, pick.path) : []),
                   ],
                 }
               : states[0]
@@ -1055,6 +1328,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         }
         const text = noteText(counts)
         if (text && host.chat(chat.id)) host.note(chat.id, text, { panel: PANEL })
+        if (text && values.checkAfterTurn === true && host.chat(chat.id)) startChecks(host, chat.id, values)
       }
       if (host.chat(chat.id)) refreshAround(host, chat)
       else if (chat.parentId && host.chat(chat.parentId)) host.refresh(chat.parentId)
@@ -1074,12 +1348,14 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     },
     // The core removes a deleted space's checkouts; what's cached about them goes too.
     onSpaceRemoved(space) {
+      checkRuns.get(space.id)?.stop()
       for (const { path } of space.checkouts) {
         for (const key of prs.keys()) if (key.startsWith(`${path}\n`)) prs.delete(key)
       }
     },
     onStop() {
       for (const chatId of [...live.keys()]) stopLive(chatId)
+      for (const run of checkRuns.values()) run.stop()
     },
   }
 }
