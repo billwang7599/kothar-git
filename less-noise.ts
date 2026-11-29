@@ -73,6 +73,11 @@ export function loadViewed(storage: ExtensionStorage): Record<string, string> {
   }
 }
 
+/** Ticks for files no longer listed in a repo that is: listed holds each shown repo's path and its files' view keys. */
+export function staleTicks(viewed: Record<string, string>, repos: Set<string>, listed: Set<string>) {
+  return Object.keys(viewed).filter((id) => repos.has(id.slice(0, id.indexOf('\n'))) && !listed.has(id))
+}
+
 export function saveViewed(storage: ExtensionStorage, viewed: Record<string, string>) {
   if (Object.keys(viewed).length) storage.write(VIEWED_FILE, `${JSON.stringify(viewed, null, 2)}\n`)
   else storage.remove(VIEWED_FILE)

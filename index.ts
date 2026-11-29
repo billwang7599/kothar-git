@@ -28,7 +28,7 @@ import {
 } from './checks.ts'
 import { cleanupCheckout, cleanupStrayWorktrees } from './cleanup.ts'
 import { annotationsOf, checksView, elsewhereView, fileProblemsView, problemComment, splitProblems, toneOf, type RepoChecks } from './problems.ts'
-import { attributeKinds, DIFF_CONTEXT, fingerprints, generatedKind, loadViewed, saveViewed, viewKey } from './less-noise.ts'
+import { attributeKinds, DIFF_CONTEXT, fingerprints, generatedKind, loadViewed, saveViewed, staleTicks, viewKey } from './less-noise.ts'
 import {
   anchorOf,
   diffRows,
@@ -403,6 +403,7 @@ export function diffView(selected: Selected, diff: string, comments: ReviewComme
       annotationButton: { label: 'Comment', action: 'problem-comment', hint: 'Add it to your review comments on this line, to send with the rest' },
       jump: 'jump',
     }),
+    viewed: 'viewed',
   }
 }
 
@@ -798,9 +799,14 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
   const folded = (key: string, state: RepoState, pick: Selected) =>
     !!state[pick.group].find((f) => f.path === pick.file)?.generated && !unfolded.get(key)?.has(diffKeyOf(pick))
 
-  // Marks the files the user ticked viewed, and drops the ticks of files that changed since.
+  // Marks the files the user ticked viewed, and drops the ticks of files that changed since or left the list.
   const markViewed = async (host: ExtensionHost, storage: ExtensionStorage, viewed: Record<string, string>, states: RepoState[]) => {
-    let dropped = false
+    const listed = new Set(
+      states.flatMap((s) => (['uncommitted', 'committed'] as const).flatMap((g) => s[g].map((f) => viewKey(s.target.path, g, f.path)))),
+    )
+    const gone = staleTicks(viewed, new Set(states.map((s) => s.target.path)), listed)
+    for (const id of gone) delete viewed[id]
+    let dropped = gone.length > 0
     for (const state of states) {
       for (const group of ['uncommitted', 'committed'] as const) {
         const ticked = state[group].filter((f) => viewed[viewKey(state.target.path, group, f.path)] !== undefined)
@@ -903,7 +909,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
             label: change.viewed ? '✓ Viewed' : 'Mark as viewed',
             variant: change.viewed ? 'normal' : 'ghost',
             action: { name: 'viewed', value: { ...pick } },
-            hint: change.viewed ? 'Viewed. Click to mark it not viewed' : 'Tick it off. The mark clears if the file changes again',
+            hint: change.viewed ? 'Viewed. Click or press V to mark it not viewed' : 'Tick it off (V). The mark clears if the file changes again',
           },
           ...(onDisk(pick)
             ? [
@@ -995,7 +1001,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
       return
     }
     if (action.name === 'viewed') {
-      const pick = pickOf(action.value)
+      const pick = pickOf(action.value) ?? selected.get(key)
       const storage = storageOf(host, chat.id)
       if (!pick || !storage) return
       const viewed = loadViewed(storage)

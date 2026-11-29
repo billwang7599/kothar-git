@@ -6,7 +6,7 @@ import { afterEach, expect, it } from 'vitest'
 import type { ChatDetail, ExtensionContext, ExtensionHost, ExtensionListItem, ExtensionStorage, ExtensionView } from '@kothar/extension-api'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { createGitExtension, diffOf, repoState, REVIEW } from './index.ts'
-import { generatedByAttributes, generatedKind } from './less-noise.ts'
+import { generatedByAttributes, generatedKind, staleTicks, viewKey } from './less-noise.ts'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -71,6 +71,7 @@ function setup(dir: string) {
   return {
     spaceValues,
     opened,
+    stored: () => storage.read('review-viewed.json'),
     draw: async () => (await popup.render(chat, context)) as Extract<ExtensionView, { type: 'split' }>,
     act: (name: string, value?: unknown) => popup.onAction!({ name, value } as never, chat, context),
   }
@@ -186,4 +187,31 @@ it('says what an empty Changes view means and what fills it', async () => {
     title: 'No changes yet',
     text: expect.stringContaining('When an agent edits files here'),
   })
+})
+
+it('drops ticks for files no longer listed in a shown repo, and keeps those of repos not shown', () => {
+  const viewed = {
+    [viewKey('/r', 'uncommitted', 'a.ts')]: 'x',
+    [viewKey('/r', 'uncommitted', 'gone.ts')]: 'y',
+    [viewKey('/r', 'committed', 'a.ts')]: 'z',
+    [viewKey('/other', 'uncommitted', 'b.ts')]: 'w',
+  }
+  const listed = new Set([viewKey('/r', 'uncommitted', 'a.ts')])
+  expect(staleTicks(viewed, new Set(['/r']), listed)).toEqual([viewKey('/r', 'uncommitted', 'gone.ts'), viewKey('/r', 'committed', 'a.ts')])
+})
+
+it('V in the diff ticks the open file, and a tick for a file that left the list is dropped from storage', async () => {
+  const dir = repo()
+  const { draw, act, stored } = setup(dir)
+  let view = await draw()
+  expect(views(view.main).find((v) => v.type === 'diff')).toMatchObject({ viewed: 'viewed' })
+  await act('viewed')
+  await act('viewed', pick(dir, 'style.css'))
+  view = await draw()
+  expect(heading(view)).toContain('2 of 4 viewed')
+  expect(row(view, 'long.txt').badges?.map((b) => b.text)).toEqual(['✓ viewed'])
+  execFileSync('git', ['-C', dir, 'checkout', '--', 'style.css'])
+  await act('refresh')
+  await draw()
+  expect(Object.keys(JSON.parse(stored() ?? '{}')).map((k) => k.split('\n').at(-1))).toEqual(['long.txt'])
 })
