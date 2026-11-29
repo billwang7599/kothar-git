@@ -528,3 +528,11 @@ describe('review comments', () => {
     expect(diffIn(await t.panel(id, { action: open }, 'changes-review'))!.text).toContain('+see')
   })
 })
+
+describe('settings', () => {
+  it('Remove merged checkouts opens with one line on what it deletes and what it never does', () => {
+    const setting = createGitExtension().settings!.find((s) => s.key === 'cleanup')!
+    const first = setting.description!.split(/(?<=\.) /)[0]!
+    expect(first).toMatch(/^Deletes a space’s checkout and its local branch once merged; never one with uncommitted changes\.$/)
+  })
+})

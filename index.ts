@@ -1120,10 +1120,11 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         key: 'cleanup',
         label: 'Remove merged checkouts',
         description:
-          'After a turn, a space’s checkout goes, with its local branch, once the branch’s pull request is merged or ' +
-          'the branch is merged into the default branch and deleted on the remote. Never your own checkout, one with ' +
-          'uncommitted changes, or one in use by a running chat. The next message makes a fresh checkout. Other ' +
-          'worktrees an agent made in the space’s work folder go too, once their branch is merged and deleted on the remote.',
+          'Deletes a space’s checkout and its local branch once merged; never one with uncommitted changes. After a ' +
+          'turn, a checkout goes once its branch’s pull request is merged, or the branch is merged into the default ' +
+          'branch and deleted on the remote. Never your own checkout or one in use by a running chat. The next message ' +
+          'makes a fresh checkout. Other worktrees an agent made in the space’s work folder go too, once their branch ' +
+          'is merged and deleted on the remote.',
         type: 'boolean',
         default: true,
       },
