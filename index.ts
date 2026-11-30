@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import type {
   ChatDetail,
   Checkout,
@@ -160,18 +160,31 @@ export function checksOf(rollup: unknown): PrStatus['checks'] {
   return 'passing'
 }
 
+// A folder git can open: it holds .git, and a worktree's .git file still names an admin folder that exists. Sync and
+// cheap, because it also decides whether the tab shows.
+export function isRepo(path: string) {
+  const dotGit = join(path, '.git')
+  try {
+    if (statSync(dotGit).isDirectory()) return true
+    const gitdir = readFileSync(dotGit, 'utf8').match(/^gitdir:\s*(.+)$/m)?.[1]?.trim()
+    return !!gitdir && existsSync(resolve(path, gitdir))
+  } catch {
+    return false
+  }
+}
+
 export function targetsOf(host: ExtensionHost, chatId: string): Target[] {
   const space = host.space(chatId)
   if (!space) return []
   // A checkout the cleanup removed stays in the space's record until its next message makes a new one. The Machine is
   // this computer for now, so the file system can tell.
   const checkouts = space.checkouts
-    .filter((c) => existsSync(c.path))
+    .filter((c) => isRepo(c.path))
     .map((checkout) => ({ folder: checkout.folder, path: checkout.path, checkout }))
   // Workers' own checkouts: a worker sees only its own; the space sees its own, then each worker's that's still there,
   // counted against the space's branch it merges into.
   const workers = (space.workerCheckouts ?? [])
-    .filter((c) => existsSync(c.path))
+    .filter((c) => isRepo(c.path))
     .map(({ worker, name, state, ...checkout }) => ({
       folder: checkout.folder,
       path: checkout.path,
@@ -181,8 +194,9 @@ export function targetsOf(host: ExtensionHost, chatId: string): Target[] {
     }))
   const own = workers.filter((w) => w.worker === chatId)
   if (own.length) return own.map(({ worker: _, ...target }) => target)
+  // A folder of the user's that went missing still shows, to say so.
   const waiting = space.folders
-    .filter((f) => f.git && !checkouts.some((c) => c.folder === f.path))
+    .filter((f) => f.git && (!existsSync(f.path) || isRepo(f.path)) && !checkouts.some((c) => c.folder === f.path))
     .map((f) => ({ folder: f.path, path: f.path }))
   return [...checkouts, ...waiting, ...workers.map(({ worker: _, ...target }) => target)]
 }

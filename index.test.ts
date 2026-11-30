@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -400,7 +400,7 @@ describe('reading git', () => {
 
 describe("workers' own checkouts", () => {
   it('lists them after the space’s, labelled, and shows a worker only its own', () => {
-    const [mine, theirs, space] = [tempDir(), tempDir(), tempDir()]
+    const [mine, theirs, space] = [repo(), repo(), repo()]
     const detail: SpaceDetail = {
       id: 's1',
       name: 'App',
@@ -421,6 +421,59 @@ describe("workers' own checkouts", () => {
     expect(targetsOf(host, 'w1')).toEqual([
       { folder: '/repo', path: mine, checkout: { folder: '/repo', path: mine, branch: 'kothar-worker/app/w1-a', from: 'kothar/app' }, label: 'repo · worker A' },
     ])
+  })
+})
+
+describe('folders that are not repos', () => {
+  const spaceOf = (detail: Partial<SpaceDetail>) => {
+    const host = { space: () => ({ id: 's1', name: 'App', folders: [], checkouts: [], ...detail }) } as unknown as ExtensionHost
+    const panel = createGitExtension().panels!.find((p) => p.id === 'changes')!
+    const shown = () => panel.shown!({ id: 's1', keepsContext: true } as ChatDetail, { host } as unknown as ExtensionContext)
+    return { targets: () => targetsOf(host, 's1').map((t) => t.path), shown }
+  }
+  const staleWorktree = () => {
+    const dir = tempDir()
+    writeFileSync(join(dir, '.git'), `gitdir: ${join(dir, 'pruned', '.git', 'worktrees', 'x')}\n`)
+    return dir
+  }
+
+  it('skips a worktree whose admin folder was pruned, and a plain folder, and keeps a real repo', () => {
+    const [stale, plain, real] = [staleWorktree(), tempDir(), repo()]
+    const { targets, shown } = spaceOf({
+      folders: [{ path: plain, git: true }],
+      checkouts: [{ folder: '/repo', path: real, branch: 'kothar/app' }],
+      workerCheckouts: [{ folder: '/repo', path: stale, branch: 'w', from: 'kothar/app', worker: 'w1', name: 'A', state: 'kept' }],
+    })
+    expect(targets()).toEqual([real])
+    expect(shown()).toBe(true)
+  })
+
+  it('keeps a linked worktree whose admin folder is there', () => {
+    const main = repo()
+    const linked = join(tempDir(), 'linked')
+    sh(main, 'worktree', 'add', '-q', '-b', 'feat', linked)
+    expect(spaceOf({ checkouts: [{ folder: main, path: linked, branch: 'feat' }] }).targets()).toEqual([linked])
+  })
+
+  it('hides the tab when no repo is left', () => {
+    const plain = tempDir()
+    mkdirSync(join(plain, 'src'))
+    const { targets, shown } = spaceOf({
+      folders: [{ path: plain, git: true }],
+      workerCheckouts: [{ folder: '/repo', path: staleWorktree(), branch: 'w', from: 'main', worker: 'w1', name: 'A', state: 'review' }],
+    })
+    expect(targets()).toEqual([])
+    expect(shown()).toBe(false)
+  })
+
+  it("still shows a repo's own git error, and a user's folder that went missing", async () => {
+    const real = repo()
+    writeFileSync(join(real, '.git', 'HEAD'), 'garbage\n')
+    const gone = join(tempDir(), 'moved')
+    const { targets } = spaceOf({ folders: [{ path: real, git: true }, { path: gone, git: true }] })
+    expect(targets()).toEqual([real, gone])
+    const run = sandboxingMachine.run.bind(sandboxingMachine) as never
+    expect((await repoState(run, { folder: real, path: real })).error).toBeTruthy()
   })
 })
 
