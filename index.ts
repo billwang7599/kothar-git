@@ -1120,7 +1120,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     description:
       'A Changes tab for spaces with git folders: each checkout’s branch, how far it is from its upstream, the files ' +
       'changed with their diffs, and its pull request if gh is signed in. Read-only.',
-    enabledByDefault: false,
+    enabledByDefault: true,
     settings: [
       {
         key: 'cleanup',
