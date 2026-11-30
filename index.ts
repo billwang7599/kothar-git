@@ -357,16 +357,16 @@ function fileItem(state: RepoState, group: Group, file: FileChange, selected?: S
   const value = { path: state.target.path, group, file: file.path }
   const marks: NonNullable<ExtensionListItem['badges']> = []
   if (problems.length) marks.push({ text: countText(problems), tone: toneOf(problems), hint: 'Problems the checks found in this file' })
-  if (file.viewed) marks.push({ text: '✓ viewed', tone: 'success', hint: VIEWED_HINT })
   if (file.generated) marks.push({ text: file.generated, tone: 'muted', hint: GENERATED_HINT })
   if (file.staged === 'all') marks.push({ text: 'staged', tone: 'muted', hint: 'Staged for the next commit' })
   if (file.staged === 'part') marks.push({ text: 'partly staged', tone: 'muted', hint: 'Some of its changes are staged for the next commit' })
   if (comments > 0) marks.push({ text: `${comments}`, tone: 'accent', hint: plural(comments, 'comment') })
   const badges = marks.length ? { badges: marks } : {}
   const label = file.from ? `${file.from} → ${file.path}` : file.path
+  const button = viewedButton(file, value)
   // The tab is a menu: a file's row opens its diff in the pop-out, never under the row.
   if (popup) {
-    return { key: `${group}:${file.path}`, label, path: true, detail: counts, ...badges, action: { name: 'review', value }, popup: REVIEW, hint: 'Open the diff' }
+    return { key: `${group}:${file.path}`, label, path: true, detail: counts, ...badges, action: { name: 'review', value }, popup: REVIEW, hint: 'Open the diff', button }
   }
   const open = selected?.path === state.target.path && selected.group === group && selected.file === file.path
   return {
@@ -378,7 +378,15 @@ function fileItem(state: RepoState, group: Group, file: FileChange, selected?: S
     ...badges,
     action: { name: 'open', value },
     hint: 'Show the diff',
+    button,
   }
+}
+
+// A row's Viewed toggle, after GitHub's per-file checkbox; its label is its state, so the row needs no viewed badge.
+function viewedButton(file: FileChange, value: Selected): NonNullable<ExtensionListItem['button']> {
+  return file.viewed
+    ? { label: '✓ Viewed', action: { name: 'viewed', value }, hint: `${file.path} is viewed. Click to mark it not viewed` }
+    : { label: 'Mark viewed', action: { name: 'viewed', value }, hint: `Mark ${file.path} viewed (V in its diff). The mark clears if the file changes again` }
 }
 
 const PR_TONES: Record<string, ExtensionTone> = { OPEN: 'success', MERGED: 'accent', CLOSED: 'faint' }
