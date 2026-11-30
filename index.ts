@@ -27,6 +27,7 @@ import {
   type ToolOutcome,
 } from './checks.ts'
 import { cleanupCheckout, cleanupStrayWorktrees } from './cleanup.ts'
+import { repoFileOf, unchangedFileView, type LinkedFile } from './file-links.ts'
 import { annotationsOf, checksView, elsewhereView, fileProblemsView, problemComment, splitProblems, toneOf, type RepoChecks } from './problems.ts'
 import { attributeKinds, DIFF_CONTEXT, fingerprints, generatedKind, loadViewed, saveViewed, staleTicks, viewKey } from './less-noise.ts'
 import {
@@ -408,7 +409,16 @@ export const diffKeyOf = (s: Selected) => `${s.path}\n${s.group}\n${s.file}`
 // The diff of the file open in a panel, with its comments and the actions to add, edit and delete them. open: its
 // lines open in the user's editor.
 // annotations: the file's problems, drawn under their lines.
-export function diffView(selected: Selected, diff: string, comments: ReviewComment[], fill = false, open = false, annotations?: ExtensionDiffAnnotation[]): ExtensionView {
+// goTo: the line a file link named, to scroll to.
+export function diffView(
+  selected: Selected,
+  diff: string,
+  comments: ReviewComment[],
+  fill = false,
+  open = false,
+  annotations?: ExtensionDiffAnnotation[],
+  goTo?: { key: string; line: number },
+): ExtensionView {
   const mine = comments.filter((c) => c.path === selected.path && c.group === selected.group && c.file === selected.file)
   return {
     type: 'diff',
@@ -426,6 +436,7 @@ export function diffView(selected: Selected, diff: string, comments: ReviewComme
       jump: 'jump',
     }),
     viewed: 'viewed',
+    ...(goTo && { goTo }),
   }
 }
 
@@ -564,6 +575,9 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
   const checkRuns = new Map<string, { stop: () => void; progress: Map<string, RepoChecks['progress']>; names: Map<string, string[]> }>()
   // Comments deleted lately, by id, with where they stood, so Undo can put one back.
   const removed = new Map<string, { comment: ReviewComment; index: number }>()
+  // Per chat, the file a link in it opened in the pop-out, until the user picks another there.
+  const linked = new Map<string, LinkedFile>()
+  let links = 0
 
   const spaceIdOf = (host: ExtensionHost, chatId: string) => host.space(chatId)?.id
 
@@ -957,6 +971,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
 
   const panelAction = async (action: ExtensionAction, chat: ChatDetail, { host, values }: ExtensionContext, panel: string) => {
     const key = keyOf(chat.id, panel)
+    if (['open', 'review', 'popout', 'jump'].includes(action.name)) linked.delete(chat.id)
     if (action.name === 'checks') {
       const only = (action.value as { path?: unknown } | null)?.path
       startChecks(host, chat.id, values, typeof only === 'string' ? only : undefined)
@@ -1242,8 +1257,9 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         async render(chat, { host }) {
           let { states, pick, picked, diff, whitespace } = await panelState(host, chat, REVIEW)
           const key = keyOf(chat.id, REVIEW)
-          // The pop-out always shows a file when there is one: the first worth reading, else the first of any.
-          if (!pick) {
+          // The pop-out always shows a file when there is one: the first worth reading, else the first of any. Not when a
+          // link opened a file with no changes, which shows instead.
+          if (!pick && !linked.has(chat.id)) {
             const files = states.flatMap((s) =>
               (['uncommitted', 'committed'] as const).flatMap((group) =>
                 s[group].map((f) => ({ state: s, change: f, pick: { path: s.target.path, group, file: f.path } })),
@@ -1258,6 +1274,9 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
               if (typeof diff === 'string') shownDiffs.set(key, { selected: pick, text: diff })
             }
           }
+          const link = linked.get(chat.id)
+          const linkedHere = link && pick && link.path === pick.path && link.file === pick.file
+          const unchanged = link && !linkedHere && states.some((s) => s.target.path === link.path) ? link : undefined
           const comments = commentsFor(host, chat.id, states)
           const found = checksFor(host, chat.id, states)
           if (found.stale) await found.stale()
@@ -1279,8 +1298,12 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
                 setting: 'hideWhitespace',
                 hint: 'Leave out lines whose only change is spaces, tabs or line breaks (git diff -w). Kept for this space.',
               },
-              ...states.map((s) => repoView(s, pick, undefined, { comments, checks: checks.get(s.target.path) })),
+              ...states.map((s) => repoView(s, unchanged ? undefined : pick, undefined, { comments, checks: checks.get(s.target.path) })),
             ],
+          }
+          if (unchanged) {
+            const state = states.find((s) => s.target.path === unchanged.path)!
+            return { type: 'split', side, main: unchangedFileView(unchanged, state.target.label ?? basename(state.target.folder)) }
           }
           const change = pick && picked ? picked[pick.group].find((f) => f.path === pick.file) : undefined
           const fileChecks = pick ? checks.get(pick.path) : undefined
@@ -1306,7 +1329,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
                       : typeof diff === 'object'
                         ? { type: 'text', text: diff.error, tone: 'error', small: true }
                         : diff?.trim()
-                          ? diffView(pick, diff, comments, true, !!onDisk(pick), annotations)
+                          ? diffView(pick, diff, comments, true, !!onDisk(pick), annotations, linkedHere && link.line ? { key: link.key, line: link.line } : undefined)
                           : change.whitespace
                             ? { type: 'empty', text: 'Only whitespace changed in this file, and whitespace changes are hidden.' }
                             : { type: 'empty', text: 'No diff' },
@@ -1323,6 +1346,26 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         },
       },
     ],
+    fileOpener: {
+      label: 'Open in Changes',
+      panel: REVIEW,
+      shown: (chat, { host }) => chat.keepsContext && targetsOf(host, chat.id).length > 0,
+      // A file in one of the chat's repos opens there: its diff if it changed, else the file as it is. Anything else, a
+      // folder included, goes to the editor.
+      async open(file, chat, { host }) {
+        const targets = targetsOf(host, chat.id)
+        const at = repoFileOf(file.path, targets.map((t) => t.path))
+        const target = at && targets.find((t) => t.path === at.path)
+        if (!at || !target || !isRepo(target.path) || statSync(file.path).isDirectory()) return false
+        const state = await repoState(host.run, target, prFor(host.run, target.path), { whitespace: hidesWhitespace(host, chat.id) })
+        const group = (['uncommitted', 'committed'] as const).find((g) => state[g].some((f) => f.path === at.file))
+        const key = keyOf(chat.id, REVIEW)
+        if (group) selected.set(key, { path: at.path, group, file: at.file })
+        else selected.delete(key)
+        linked.set(chat.id, { ...at, ...(file.line && { line: file.line }), key: `link-${++links}` })
+        return true
+      },
+    },
     async onTurnStarted({ chat }, { host }) {
       if (!chat.keepsContext || chat.worker) return
       const shots = new Map<string, Snapshot>()
@@ -1372,6 +1415,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         shownDiffs.delete(key)
         reuse.delete(key)
       }
+      linked.delete(chat.id)
       before.delete(chat.id)
       stopLive(chat.id)
     },
