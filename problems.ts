@@ -81,7 +81,7 @@ export function checksView(path: string, checks: RepoChecks, toComment: number):
       type: 'row',
       justify: 'between',
       children: [
-        { type: 'text', text: 'From before the latest change', tone: 'warning', small: true, hint: 'Files changed after these checks ran, so lines may have moved. Problems are listed but not shown under lines.' },
+        { type: 'text', text: 'From before the latest change, so lines may have moved', tone: 'warning', small: true },
         { type: 'button', label: 'Run again', variant: 'ghost', action: { name: 'checks', value: { path } } },
       ],
     })
@@ -116,7 +116,6 @@ export function checksView(path: string, checks: RepoChecks, toComment: number):
           label: toComment === 1 ? 'Add the problem as a comment' : `Add all ${toComment} as comments`,
           variant: 'ghost',
           action: { name: 'problems-comment', value: { path } },
-          hint: 'Each problem in a changed file becomes a review comment on its line. Send then sends them with your other comments.',
         },
       ],
     })
@@ -136,15 +135,13 @@ export function elsewhereView(path: string, elsewhere: { problem: Problem; index
     detail: p.rule ? `${p.source} · ${p.rule}` : p.source,
     dot: p.severity === 'error' ? 'error' : p.severity === 'warning' ? 'warning' : 'muted',
     action: { name: 'open-problem', value: { path, file: p.file, line: p.line } },
-    hint: `Open ${p.file} at line ${p.line} in your editor`,
   }))
   return [
     {
       type: 'text',
-      text: `In files this change didn’t touch · ${countText(elsewhere.map((e) => e.problem))}${stale ? ' · from before the latest change' : ''}`,
+      text: `In files this change didn’t touch, so maybe not from it · ${countText(elsewhere.map((e) => e.problem))}${stale ? ' · from before the latest change' : ''}`,
       tone: 'muted',
       small: true,
-      hint: 'The checks don’t run on the base too, so Kothar can’t tell whether this change caused these.',
     },
     { type: 'list', label: 'Problems in files this change didn’t touch', items },
     ...(elsewhere.length > shown.length ? [{ type: 'text', text: `and ${elsewhere.length - shown.length} more`, tone: 'muted', small: true } satisfies ExtensionView] : []),

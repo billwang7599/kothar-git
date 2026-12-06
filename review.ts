@@ -135,7 +135,7 @@ export function reviewMessage(comments: ReviewComment[], targets: ReviewTarget[]
     const target = targets.find((t) => t.path === path)
     const branch = target?.branch ? ` on branch ${target.branch}` : ''
     const where = target?.worker
-      ? `Worker "${target.worker}"'s ${target.repo} worktree${branch}, at ${path}. Make these changes there, on that branch, not in the space's own checkout.`
+      ? `Subagent "${target.worker}"'s ${target.repo} worktree${branch}, at ${path}. Make these changes there, on that branch, not in the space's own checkout.`
       : `${target?.repo ?? path}${branch}, at ${path}.`
     lines.push('', `## ${where}`)
     const ordered = [...list].sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start)

@@ -62,7 +62,7 @@ describe('diff lines', () => {
 })
 
 describe('the message', () => {
-  it("asks the agent to apply every comment, saying which worker's worktree each is about", () => {
+  it("asks the agent to apply every comment, saying which subagent's worktree each is about", () => {
     const text = reviewMessage(
       [
         comment({ id: 'c2', file: 'b.ts', start: 10, end: 12, quote: '+x\n+y\n+z', text: 'Name these', group: 'committed' }),
@@ -94,7 +94,7 @@ describe('the message', () => {
         '```',
         'Name these',
         '',
-        '## Worker "Fix login"\'s app worktree on branch kothar-worker/w1, at /work/workers/w1/app. Make these changes there, on that branch, not in the space\'s own checkout.',
+        '## Subagent "Fix login"\'s app worktree on branch kothar-worker/w1, at /work/workers/w1/app. Make these changes there, on that branch, not in the space\'s own checkout.',
         '',
         '3. a.txt, line 2 (uncommitted change):',
         '```diff',

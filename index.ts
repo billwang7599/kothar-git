@@ -677,14 +677,15 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
 
   const checksButton = (running: boolean): ExtensionView =>
     running
-      ? { type: 'button', label: 'Stop checks', variant: 'ghost', action: { name: 'stop-checks' }, hint: 'Stop the checks running now. What they found so far is kept.' }
+      ? { type: 'button', label: 'Stop checks', variant: 'ghost', action: { name: 'stop-checks' }, hint: 'Keeps what they found so far' }
       : {
           type: 'button',
           label: 'Run checks',
           variant: 'ghost',
           action: { name: 'checks' },
-          hint: 'Run the repo’s own linters and type checkers (ESLint, Biome, tsc, Ruff, mypy, Pyright, clippy, go vet, and your custom commands) and show their problems on the diff',
+          hint: 'The repo’s own linters and type checkers',
         }
+
 
   // Problems become review comments on their lines: one (by its index), a file's, or every changed file's of a repo.
   const commentProblems = async (host: ExtensionHost, chatId: string, key: string, path: string, pickProblem: (p: Problem, index: number) => boolean) => {
@@ -881,7 +882,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
             label: `Send ${plural(count, 'comment')}`,
             variant: 'primary',
             action: { name: 'send' },
-            hint: 'Send every comment to the space’s agent in one message, asking it to apply them. It waits behind a running turn.',
+            hint: 'In one message to the space’s agent',
           },
         ]
       : []

@@ -398,8 +398,8 @@ describe('reading git', () => {
   })
 })
 
-describe("workers' own checkouts", () => {
-  it('lists them after the space’s, labelled, and shows a worker only its own', () => {
+describe("subagents' own checkouts", () => {
+  it('lists them after the space’s, labelled, and shows a subagent only its own', () => {
     const [mine, theirs, space] = [repo(), repo(), repo()]
     const detail: SpaceDetail = {
       id: 's1',

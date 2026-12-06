@@ -51,13 +51,13 @@ export function unchangedFileView(linked: LinkedFile, label: string): ExtensionV
         type: 'row',
         justify: 'end',
         children: [
-          { type: 'badge', text: badge, hint: 'This file has no changes to review: it shows as it is on disk' },
+          { type: 'badge', text: badge, hint: 'No changes: as it is on disk' },
           {
             type: 'button',
             label: 'Open in editor',
             variant: 'ghost',
             action: { name: 'edit', value: { path: linked.path, group: 'uncommitted', file: linked.file, ...(linked.line && { line: linked.line }) } },
-            hint: 'Open the file in your editor, at the line the link named',
+            hint: 'At the line the link named',
           },
         ],
       },
