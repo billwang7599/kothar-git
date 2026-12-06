@@ -136,3 +136,34 @@ export async function cleanupStrayWorktrees(
   }
   return removed
 }
+
+// A subagent's copy that took itself away, and why.
+export type CopyRemoved = { path: string; worker: string; name: string; branch: string; reason: string; branchKept?: true }
+
+// Removes subagents' copies (Settings → Subagents' own copy) whose branch was merged outside Kothar, such as its pull
+// request merged on GitHub: the core removes a copy when the user merges or discards it from the subagent's report,
+// but not then. Only a copy that's done (waiting for review, or kept), has nothing uncommitted or untracked, and whose
+// branch counts as merged (mergedReason); only while the space is still idle. Its branch goes with git branch -d, so
+// git keeps one whose work isn't in the default branch (a squash merge) and says so. The core finds the copy gone and
+// makes a fresh one if the subagent works again.
+export async function cleanupSubagentCopies(
+  run: Run,
+  space: Pick<SpaceDetail, 'workerCheckouts'>,
+  stillIdle: () => boolean = () => true,
+): Promise<CopyRemoved[]> {
+  const removed: CopyRemoved[] = []
+  for (const copy of space.workerCheckouts ?? []) {
+    if (copy.state === 'working' || copy.path === copy.folder || !existsSync(copy.path)) continue
+    const branch = await tryGit(run, copy.path, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+    if (!branch) continue
+    if ((await tryGit(run, copy.path, ['status', '--porcelain'])) !== '') continue
+    const reason = await mergedReason(run, copy.path, branch)
+    if (!reason) continue
+    if (!stillIdle()) return removed
+    // Without --force, git itself refuses a copy that changed since the status above.
+    if ((await tryGit(run, copy.folder, ['worktree', 'remove', copy.path])) === undefined) continue
+    const deleted = (await tryGit(run, copy.folder, ['branch', '-d', branch])) !== undefined
+    removed.push({ path: copy.path, worker: copy.worker, name: copy.name, branch, reason, ...(!deleted && { branchKept: true as const }) })
+  }
+  return removed
+}

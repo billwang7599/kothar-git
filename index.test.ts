@@ -8,18 +8,27 @@ import { createFakeAdapter, type FakeStep } from '@kothar/core/fake'
 import { startCore } from '@kothar/core/main'
 import type { ClientMessage, CoreMessage, Machine, SessionOptions } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
+import { makeStackRepo } from './fixtures/stack-repo.ts'
+import { STACKS } from './stack-view.ts'
+import { checkoutFiles, checkoutOverview, type CheckoutReview } from './checkout-review.ts'
 import {
+  checkoutHead,
+  checkoutSection,
   checksOf,
   createGitExtension,
+  diffOf,
+  filesOf,
   FILES_MAX,
   LIVE_REFRESH_MS,
   noteText,
   parseNumstat,
   PR_TTL_MS,
   repoState,
-  repoView,
   REVIEW,
+  subagentTitle,
+  statusLine,
   targetsOf,
+  whereText,
   type RepoState,
 } from './index.ts'
 
@@ -78,6 +87,8 @@ async function start(work: (cwd: string) => void = () => {}, gh: Gh = noGh, cloc
   const kothar = await startCore({ env, adapters: [createFakeAdapter(script, 0)], extensions: [extension], machine })
   cleanups.push(() => kothar.close(true))
   const { core } = kothar
+  // These tests are about checkouts: a new install edits git folders in place.
+  core.handle({ type: 'gitMode.set', mode: 'worktree' }, () => {})
   const messages: CoreMessage[] = []
   core.onMessage((m) => messages.push(m))
   const replies: CoreMessage[] = []
@@ -162,16 +173,18 @@ describe('the Git tab', () => {
     writeFileSync(join(dir, 'a.txt'), 'one\n')
     const t = await start()
     const id = t.create('Repo', [dir])
-    expect(textOf(await t.panel(id))).toEqual([
-      'Pop out',
-      'Run checks',
-      'Refresh',
-      basename(dir),
-      'main',
-      'Uncommitted',
-      'a.txt',
-      '+0 −1',
+    const view = await t.panel(id)
+    // A card: its name and one status line, no file rows; the card opens its files in the pop-out.
+    expect(textOf(view)).toEqual([basename(dir), '1 file changed · +0 −1'])
+    // Run checks, quiet, then Refresh as an icon, sit on the tab's title line (the stack's header), not at its foot.
+    expect((view as Extract<ExtensionView, { type: 'stack' }>).header).toEqual([
+      expect.objectContaining({ label: 'Run checks', variant: 'ghost', action: { name: 'checks' } }),
+      expect.objectContaining({ label: 'Refresh', icon: 'refresh' }),
     ])
+    // The branch is no chip, and the card has no hover text: the branch and the rest are in the pop-out it opens.
+    const [section] = sectionsIn(view)
+    expect(section!.badges).toBeUndefined()
+    expect(section!.hint).toBeUndefined()
   })
 
   it("lists a checkout's committed and uncommitted changes, opens a file's diff, and notes the turn", async () => {
@@ -192,28 +205,49 @@ describe('the Git tab', () => {
       panel: 'changes',
     })
     const view = await t.panel(id)
-    expect(textOf(view)).toEqual([
-      'Pop out',
-      'Run checks',
-      'Refresh',
-      basename(dir),
-      branch,
-      'Uncommitted',
-      'a.txt',
-      '+1 −1',
-      'new.txt',
-      'new',
-      'Committed since main',
-      'b.txt',
-      '+1 −0',
-    ])
-    // A file's row is one line that opens its diff in the pop-out; the tab never unfolds a diff under it.
-    const row = viewsIn(view).flatMap((v) => (v.type === 'list' ? v.items : [])).find((i) => i.label === 'b.txt')!
-    expect(row).toMatchObject({ popup: REVIEW, action: { name: 'review' } })
-    const tab = await t.panel(id, { action: row.action! })
+    // The tab is a card a checkout: its name and one plain status line, the whole card opening it in the pop-out.
+    // New files have no line counts yet, so new.txt adds to the files, not the lines. No file rows: they're in the pop-out.
+    expect(textOf(view)).toEqual([basename(dir), '3 files changed · +2 −1'])
+    expect(checkoutsIn(view)).toEqual([])
+    const [section] = sectionsIn(view)
+    expect(section!.hint).toBeUndefined()
+    const row = reviewIn(section!)
+    expect(row).toMatchObject({ popup: REVIEW, action: { name: 'popout', value: { path: t.chat(id).worktrees![dir]!.path } } })
+    // No buttons in the card: the card is the button. Run checks is quiet, on the tab's title line; nothing at its foot.
+    expect(buttonsIn(section!)).toEqual([])
+    expect(buttonsIn(view)).not.toContain('Pop out')
+    const stack = view as Extract<ExtensionView, { type: 'stack' }>
+    expect(stack.header?.[0]).toMatchObject({ type: 'button', label: 'Run checks', variant: 'ghost', action: { name: 'checks' } })
+    expect(stack.children.some((v) => v.type === 'row' && v.justify === 'end')).toBe(false)
+    const refresh = (view as Extract<ExtensionView, { type: 'stack' }>).header!.find((v) => v.type === 'button' && v.label === 'Refresh')
+    // Icon-only: its name, Refresh, is its tooltip.
+    expect(refresh).toMatchObject({ icon: 'refresh', variant: 'ghost', label: 'Refresh' })
+    expect((refresh as { hint?: string } | undefined)?.hint).toBeUndefined()
+    // The row opens the pop-out on that checkout, whose file list and diffs are there.
+    const tab = await t.panel(id, { action: row!.action! })
     expect(textOf(tab).some((text) => text.startsWith('diff --git'))).toBe(false)
     const popped = await t.panel(id, undefined, REVIEW)
-    expect(textOf(popped).find((text) => text.startsWith('diff --git'))).toContain('+see')
+    // The pop-out reviews it as a pull request: Overview lists every file, the uncommitted ones marked so, with tabs for
+    // Files and its own commits.
+    expect(textOf(popped)).toEqual(expect.arrayContaining(['a.txt', 'b.txt', 'new.txt']))
+    expect(viewsIn(popped)).toContainEqual(expect.objectContaining({ type: 'segmented', value: 'overview', action: 'stack-tab' }))
+    const tabs = viewsIn(popped).find((v) => v.type === 'segmented') as Extract<ExtensionView, { type: 'segmented' }>
+    expect(tabs.options.map((o) => o.label)).toEqual(['Overview', 'Files 3', 'Commits 1'])
+    const listed = checkoutsIn(popped).filter((r) => r.key?.includes(':'))
+    expect(listed.find((r) => r.label === 'a.txt')!.badges).toContainEqual({ text: 'not committed', tone: 'muted' })
+    expect(listed.find((r) => r.label === 'b.txt')!.badges ?? []).not.toContainEqual(expect.objectContaining({ text: 'not committed' }))
+    // Files has every diff in one scroll.
+    const files = await t.panel(id, { action: { name: 'stack-tab', value: 'files' } }, REVIEW)
+    expect(diffIn(files, 'a.txt')!.text).toContain('+2')
+    expect(diffIn(files, 'b.txt')!.text).toContain('+see')
+    expect(diffIn(files, 'new.txt')!.text).toContain('+fresh')
+    // Commits lists its one commit, with that commit's diff.
+    const commits = await t.panel(id, { action: { name: 'stack-tab', value: 'commits' } }, REVIEW)
+    expect(textOf(commits)).toContain('more')
+    expect(textOf(commits).find((text) => text.startsWith('diff --git'))).toContain('+see')
+    await t.panel(id, { action: { name: 'open', value: { path: t.chat(id).worktrees![dir]!.path, group: 'committed', file: 'b.txt' } } }, REVIEW)
+    const b = await t.panel(id, undefined, REVIEW)
+    expect(sectionsIn(b).find((v) => v.key === 'committed:b.txt')).toMatchObject({ open: true, goTo: expect.any(String) })
   })
 
   it('notes nothing after a turn that changed no files', async () => {
@@ -236,7 +270,11 @@ describe('the Git tab', () => {
     const t = await start(() => {}, () => ({ code: 0, stdout: JSON.stringify(pr), stderr: '' }), clock)
     const id = t.create('Repo', [repo()])
     const view = await t.panel(id)
-    expect(textOf(view)).toEqual(expect.arrayContaining(['#7 Fix it', 'open', 'CI running']))
+    // The pull request is a line of words under the status, not chips. In the tab it's plain text, since the whole card
+    // is a button; the pop-out has it as a link.
+    expect(sectionsIn(view)[0]!.children).toContainEqual({ type: 'text', text: 'Pull request #7 · open · checks running', tone: 'muted', small: true })
+    expect(viewsIn(await t.panel(id, undefined, REVIEW))).toContainEqual({ type: 'link', text: 'Pull request #7 · open · checks running', url: 'https://github.com/o/r/pull/7' })
+    expect(sectionsIn(view)[0]!.badges).toBeUndefined()
     expect(t.ghCalls).toEqual([['pr', 'view', 'main', '--json', 'number,title,state,url,statusCheckRollup']])
     await t.panel(id)
     expect(t.ghCalls).toHaveLength(1)
@@ -251,7 +289,11 @@ describe('the Git tab', () => {
     const t = await start()
     const id = t.create('Repo', [repo()])
     const view = await t.panel(id)
-    expect(textOf(view)).toEqual(['Run checks', 'Refresh', expect.any(String), 'main', expect.stringContaining('Nothing has changed since the last commit')])
+    expect(textOf(view)).toEqual([expect.any(String), 'No changes'])
+    // A clean checkout is a card like any other; the pop-out says nothing has changed.
+    const clean = sectionsIn(view)[0]!
+    expect(reviewIn(clean)).toMatchObject({ popup: REVIEW, action: { name: 'popout' } })
+    expect(clean.children.some((v) => v.type === 'link')).toBe(false)
   })
 })
 
@@ -296,7 +338,40 @@ describe('reading git, edge cases', () => {
     expect((await repoState(run, { folder: dir, path: dir })).error).toBe(`Not a git repository: ${dir}`)
     const gone = join(dir, 'gone')
     expect((await repoState(run, { folder: gone, path: gone })).error).toBe(`Folder not found: ${gone}`)
-    expect(textOf(repoView(await repoState(run, { folder: gone, path: gone })))).toEqual(['gone', `Folder not found: ${gone}`])
+    expect(textOf(stackOf(checkoutHead(await repoState(run, { folder: gone, path: gone }))))[0]).toBe('gone')
+  })
+
+  it("counts a subagent's copy from its own start, not the work waiting for review below it", async () => {
+    // The space's branch, then others' work waiting for review on a branch above it, then the subagent's copy moved
+    // on top of that, with one file of its own committed and one not yet.
+    const dir = repo()
+    sh(dir, 'checkout', '-q', '-b', 'kothar/app')
+    sh(dir, 'checkout', '-q', '-b', 'others')
+    for (const name of ['x1.txt', 'x2.txt', 'x3.txt']) writeFileSync(join(dir, name), `${name}\n`)
+    sh(dir, 'add', '.')
+    sh(dir, 'commit', '-q', '-m', 'others')
+    const start = sh(dir, 'rev-parse', 'HEAD').trim()
+    sh(dir, 'checkout', '-q', '-b', 'helper')
+    writeFileSync(join(dir, 'own.txt'), 'mine\n')
+    sh(dir, 'add', '.')
+    sh(dir, 'commit', '-q', '-m', 'own')
+    writeFileSync(join(dir, 'a.txt'), 'one\nTWO\n')
+    const checkout = { folder: dir, path: dir, branch: 'helper', from: 'kothar/app' }
+    const paths = (state: RepoState) => state.committed.map((f) => f.path).sort()
+
+    // A report from before countFrom counts from the space's branch, as before: the others' three files too.
+    expect(paths(await repoState(run, { folder: dir, path: dir, checkout }))).toEqual(['own.txt', 'x1.txt', 'x2.txt', 'x3.txt'])
+
+    const state = await repoState(run, { folder: dir, path: dir, checkout: { ...checkout, countFrom: start } })
+    expect(paths(state)).toEqual(['own.txt'])
+    expect(state.uncommitted.map((f) => f.path)).toEqual(['a.txt'])
+    // The card's line and its file's diff agree with the count.
+    expect(statusLine(state)).toMatch(/^2 files/)
+    expect(await diffOf(run, state, 'committed', 'own.txt')).toContain('+mine')
+
+    // A start rewritten away (the copy's branch rebuilt since) falls back to the space's branch rather than failing.
+    const gone = { ...checkout, countFrom: '0123456789abcdef0123456789abcdef01234567' }
+    expect(paths(await repoState(run, { folder: dir, path: dir, checkout: gone }))).toEqual(['own.txt', 'x1.txt', 'x2.txt', 'x3.txt'])
   })
 
   it('names the commit of a detached checkout instead of calling it HEAD', async () => {
@@ -305,14 +380,17 @@ describe('reading git, edge cases', () => {
     sh(dir, 'checkout', '-q', '--detach')
     const state = await repoState(run, { folder: dir, path: dir })
     expect(state.detached).toBe(sha)
-    expect(textOf(repoView(state))).toContain(`detached at ${sha}`)
-    expect(textOf(repoView(state))).not.toContain('HEAD')
+    // The status line says so plainly, and the line under it names the commit.
+    const view = stackOf(checkoutHead(state))
+    expect(textOf(view)).toContain('No changes · no branch')
+    expect(textOf(view).some((text) => text.startsWith(`No branch, at ${sha}`))).toBe(true)
+    expect(textOf(view)).not.toContain('HEAD')
   })
 
   it('lists at most FILES_MAX files a group, and says how many more', () => {
     const files = Array.from({ length: FILES_MAX + 5 }, (_, i) => ({ path: `out/${i}.js`, untracked: true }))
     const state: RepoState = { target: { folder: '/r', path: '/r' }, branch: 'main', committed: [], uncommitted: files }
-    const view = repoView(state)
+    const view = stackOf(checkoutOverview(reviewOf(state)))
     expect(textOf(view).filter((text) => text.startsWith('out/'))).toHaveLength(FILES_MAX)
     expect(textOf(view)).toContain('and 5 more files')
   })
@@ -324,10 +402,10 @@ describe('reading git, edge cases', () => {
       committed: [],
       uncommitted: [{ path: 'a.txt', added: 1, removed: 0 }],
     }
-    const view = repoView(state, { path: '/r', group: 'uncommitted', file: 'a.txt' }, { error: 'Couldn’t read the diff: x' })
+    const view = stackOf(checkoutFiles(reviewOf(state, { tab: 'files', diffs: { error: 'x' } })))
     const find = (v: ExtensionView): ExtensionView[] =>
       'children' in v && Array.isArray(v.children) ? v.children.flatMap(find) : [v]
-    expect(find(view)).toContainEqual({ type: 'text', text: 'Couldn’t read the diff: x', tone: 'error', small: true })
+    expect(find(view)).toContainEqual({ type: 'text', text: 'Couldn’t read the changes: x', tone: 'error', small: true })
     expect(find(view).some((v) => v.type === 'code')).toBe(false)
   })
 })
@@ -456,12 +534,63 @@ describe("subagents' own checkouts", () => {
     const host = { space: () => detail } as unknown as ExtensionHost
     expect(targetsOf(host, 's1').map((t) => [t.path, t.label])).toEqual([
       [space, undefined],
-      [mine, 'repo · worker A'],
-      [theirs, 'repo · worker B (to review)'],
+      [mine, 'A'],
+      [theirs, 'B'],
     ])
+    // A title that is the whole name needs no hint.
+    expect(targetsOf(host, 's1')[2]!.about).toBeUndefined()
     expect(targetsOf(host, 'w1')).toEqual([
-      { folder: '/repo', path: mine, checkout: { folder: '/repo', path: mine, branch: 'kothar-worker/app/w1-a', from: 'kothar/app' }, label: 'repo · worker A' },
+      {
+        folder: '/repo',
+        path: mine,
+        checkout: { folder: '/repo', path: mine, branch: 'kothar-worker/app/w1-a', from: 'kothar/app' },
+        label: 'A',
+        stands: 'working',
+      },
     ])
+    // A subagent's block says first whether it waits for you.
+    const review = checkoutSection({ target: targetsOf(host, 's1')[2]!, branch: 'b', committed: [{ path: 'x.ts', added: 1, removed: 0 }], uncommitted: [] })
+    expect(review.badges?.[0]).toMatchObject({ text: 'waiting for your review', tone: 'accent' })
+    expect(review).toMatchObject({ action: { name: 'popout' }, popup: REVIEW })
+    // No hover paragraph over the card: its title and mark say it, and the pop-out has the rest.
+    expect(review.hint).toBeUndefined()
+    expect(viewsIn(review).some((v) => v.type === 'button' || v.type === 'link' || v.type === 'list')).toBe(false)
+  })
+
+  it('gives a card whose title shortens a subagent’s name that whole name as its hint, and no other', () => {
+    const path = repo()
+    const name = 'HOVER2: follow-up to QUIETHOVER (chat 7d81276e; read…'
+    const detail = { id: 's1', name: 'App', folders: [{ path: '/repo', git: true }], checkouts: [], workerCheckouts: [{ folder: '/repo', path, branch: 'b', from: 'main', worker: 'w1', name, state: 'review' }] } as SpaceDetail
+    const [target] = targetsOf({ space: () => detail } as unknown as ExtensionHost, 's1').filter((t) => t.path === path)
+    const card = checkoutSection({ target: target!, branch: 'b', committed: [{ path: 'x.ts', added: 1, removed: 0 }], uncommitted: [] })
+    expect(card).toMatchObject({ title: 'HOVER2’s changes', hint: name })
+  })
+
+  it('names a subagent by the name its task gave it, else by its whole name, never cut short', () => {
+    expect(subagentTitle('bill wang. You are MEMSPLIT2. Never merge anything.')).toBe('MEMSPLIT2’s changes')
+    expect(subagentTitle('HOVER2: follow-up to QUIETHOVER (chat 7d81276e; read…')).toBe('HOVER2’s changes')
+    // A word in capitals inside a sentence isn't a name.
+    expect(subagentTitle('Fix the CSS: buttons')).toBe('Fix the CSS: buttons')
+    expect(subagentTitle('Fix the cart')).toBe('Fix the cart')
+    expect(subagentTitle('Design exploration for the website directions')).toBe('Design exploration for the website directions')
+    expect(subagentTitle('ok bill wang  here is\nthe plan for importing')).toBe('ok bill wang here is the plan for importing')
+    for (const name of ['Design exploration for the website directions', 'ok bill wang here is the plan for importing']) {
+      expect(subagentTitle(name)).not.toContain('…')
+    }
+  })
+
+  it('shows an open or just-merged pull request, and no line for a closed one', () => {
+    const target = { folder: '/r', path: '/r' }
+    const files = { committed: [{ path: 'x.ts', added: 1, removed: 0 }], uncommitted: [] }
+    const pr = (state: string) => ({ number: 657, title: 'T', state, url: 'https://github.com/o/r/pull/657', checks: 'passing' as const })
+    const tabLines = (state: string) => textOf(checkoutSection({ target, branch: 'b', ...files, pr: pr(state) }))
+    const popLines = (state: string) => viewsIn(stackOf(checkoutHead({ target, branch: 'b', ...files, pr: pr(state) })))
+    expect(tabLines('OPEN')).toContain('Pull request #657 · open · checks passing')
+    expect(tabLines('DRAFT')).toContain('Pull request #657 · draft · checks passing')
+    expect(tabLines('MERGED')).toContain('Pull request #657 · merged · checks passing')
+    expect(tabLines('CLOSED').some((t) => t.includes('#657'))).toBe(false)
+    expect(popLines('OPEN').some((v) => v.type === 'link')).toBe(true)
+    expect(popLines('CLOSED').some((v) => v.type === 'link' || (v.type === 'text' && v.text.includes('#657')))).toBe(false)
   })
 })
 
@@ -530,7 +659,37 @@ function viewsIn(view: ExtensionView): ExtensionView[] {
           : []
   return [view, ...kids.flatMap(viewsIn)]
 }
-const diffIn = (view: ExtensionView) => viewsIn(view).find((v) => v.type === 'diff') as Extract<ExtensionView, { type: 'diff' }> | undefined
+// List rows anywhere in a view: the tab's and pop-out's file rows.
+const checkoutsIn = (view: ExtensionView) => viewsIn(view).flatMap((v) => (v.type === 'list' ? v.items : []))
+// The tab's blocks, one a checkout.
+const sectionsIn = (view: ExtensionView) => viewsIn(view).filter((v): v is Extract<ExtensionView, { type: 'section' }> => v.type === 'section')
+// A card's status line, and the card itself as what opens the pop-out (its action and popup).
+const statusIn = (section: Extract<ExtensionView, { type: 'section' }>) => section.children.find((v) => v.type === 'text') as Extract<ExtensionView, { type: 'text' }>
+const reviewIn = (section: Extract<ExtensionView, { type: 'section' }>) => (section.action ? section : undefined)
+// The first diff in a view, or the one of a file (its key ends in the file's path).
+const diffIn = (view: ExtensionView, file?: string) =>
+  viewsIn(view).find((v) => v.type === 'diff' && (file === undefined || v.key.endsWith(`\n${file}`))) as Extract<ExtensionView, { type: 'diff' }> | undefined
+// A checkout's review drawn from its state alone, as the pop-out draws it.
+const reviewOf = (state: RepoState, more: Partial<CheckoutReview> = {}): CheckoutReview => ({
+  path: state.target.path,
+  tab: 'overview',
+  rows: filesOf(state),
+  more: Math.max(0, state.uncommitted.length - FILES_MAX) + Math.max(0, state.committed.length - FILES_MAX),
+  commits: [],
+  moreCommits: 0,
+  summary: '',
+  checks: [],
+  problems: new Map(),
+  stale: false,
+  comments: [],
+  diffs: undefined,
+  folds: new Map(),
+  onDisk: () => false,
+  empty: { type: 'empty', text: 'No changes' },
+  ...more,
+})
+// The pop-out's Files tab, for the checkout it reviews.
+const stackOf = (views: ExtensionView[]): ExtensionView => ({ type: 'stack', children: views })
 const buttonsIn = (view: ExtensionView) => viewsIn(view).flatMap((v) => (v.type === 'button' ? [v.label] : []))
 
 describe('review comments', () => {
@@ -542,11 +701,11 @@ describe('review comments', () => {
     await t.panel(id)
     const opened = await t.panel(id, { action: { name: 'open', value: { path: dir, group: 'uncommitted', file: 'a.txt' } } }, REVIEW)
     const diff = diffIn(opened)!
-    expect(diff).toMatchObject({ comment: 'comment', remove: 'uncomment', comments: [] })
+    expect(diff).toMatchObject({ comment: 'comment@uncommitted:a.txt', remove: 'uncomment', comments: [] })
     const lines = diff.text.split('\n')
     const added = lines.indexOf('+TWO')
     // Two lines: the removed "two" and the added "TWO".
-    await t.panel(id, { action: { name: 'comment', value: { start: added - 1, end: added, text: 'Keep it lower case' } } }, REVIEW)
+    await t.panel(id, { action: { name: diff.comment!, value: { start: added - 1, end: added, text: 'Keep it lower case' } } }, REVIEW)
     const commented = await t.panel(id, undefined, REVIEW)
     expect(diffIn(commented)!.comments).toEqual([{ id: expect.any(String), text: 'Keep it lower case', start: added - 1, end: added }])
     expect(textOf(commented)).toEqual(expect.arrayContaining(['Send 1 comment', '1 comment']))
@@ -557,9 +716,9 @@ describe('review comments', () => {
     ])
     const commentId = saved[0].id
     // A line that's only context can take one too; a hunk header can't.
-    await t.panel(id, { action: { name: 'comment', value: { start: added + 1, end: added + 1, text: 'And this' } } }, REVIEW)
+    await t.panel(id, { action: { name: diff.comment!, value: { start: added + 1, end: added + 1, text: 'And this' } } }, REVIEW)
     const header = lines.findIndex((l) => l.startsWith('@@'))
-    await t.panel(id, { action: { name: 'comment', value: { start: header, end: header, text: 'No' } } }, REVIEW)
+    await t.panel(id, { action: { name: diff.comment!, value: { start: header, end: header, text: 'No' } } }, REVIEW)
     expect(JSON.parse(readFileSync(file, 'utf8'))).toHaveLength(2)
     await t.panel(id, { action: { name: 'comment', value: { id: commentId, text: 'Lower case, please' } } }, REVIEW)
     const second = JSON.parse(readFileSync(file, 'utf8'))[1].id
@@ -583,10 +742,18 @@ describe('review comments', () => {
     await t.panel(id)
     for (const [file, line, text] of [['a.txt', '+TWO', 'Lower case'], ['b.txt', '+see', 'Spell it "sea"']] as const) {
       const opened = await t.panel(id, { action: { name: 'open', value: { path: dir, group: 'uncommitted', file } } }, REVIEW)
-      const at = diffIn(opened)!.text.split('\n').indexOf(line)
-      await t.panel(id, { action: { name: 'comment', value: { start: at, end: at, text } } }, REVIEW)
+      const diff = diffIn(opened, file)!
+      const at = diff.text.split('\n').indexOf(line)
+      await t.panel(id, { action: { name: diff.comment!, value: { start: at, end: at, text } } }, REVIEW)
     }
-    expect(buttonsIn(await t.panel(id))).toContain('Send 2 comments')
+    // With comments to send, Send is the tab's one primary button, alone at its foot after the cards; Run checks stays
+    // on the title line.
+    const withComments = (await t.panel(id)) as Extract<ExtensionView, { type: 'stack' }>
+    expect(buttonsIn(withComments)).toContain('Send 2 comments')
+    expect(viewsIn(withComments.children.at(-1)!).flatMap((v) => (v.type === 'button' ? [[v.label, v.variant]] : []))).toEqual([
+      ['Send 2 comments', 'primary'],
+    ])
+    expect(withComments.header?.map((v) => v.label)).toEqual(['Run checks', 'Refresh'])
     await t.panel(id, { action: { name: 'send' } })
     await until(() => t.chat(id).entries.some((e) => e.type === 'user.message'))
     const sent = t.chat(id).entries.filter((e) => e.type === 'user.message')
@@ -602,24 +769,296 @@ describe('review comments', () => {
     expect(buttonsIn(await t.panel(id))).not.toContain('Send 2 comments')
   })
 
-  it('pops out on the file open in the tab, and keeps a file open there', async () => {
+  it('opens on the checkout’s Overview, and a file picked opens Files scrolled to it', async () => {
     const dir = repo()
     writeFileSync(join(dir, 'a.txt'), 'one\nTWO\n')
     writeFileSync(join(dir, 'b.txt'), 'bee\nsee\n')
     const t = await start()
     const id = t.create('Repo', [dir])
-    // Nothing open in the tab: the pop-out shows the first file.
-    const first = await t.panel(id, undefined, 'changes-review')
+    const first = await t.panel(id, undefined, REVIEW)
     expect(first.type).toBe('split')
-    expect(diffIn(first)).toMatchObject({ fill: true })
-    expect(diffIn(first)!.text).toContain('+TWO')
+    expect(viewsIn(first)).toContainEqual(expect.objectContaining({ type: 'segmented', value: 'overview' }))
+    expect(diffIn(first)).toBeUndefined()
+    // A file of Overview: Files, scrolled to it and open.
+    const picked = await t.panel(id, { action: { name: 'stack-goto', value: 'uncommitted:b.txt' } }, REVIEW)
+    expect(viewsIn(picked)).toContainEqual(expect.objectContaining({ type: 'segmented', value: 'files' }))
+    expect(sectionsIn(picked).find((v) => v.key === 'uncommitted:b.txt')).toMatchObject({ open: true, goTo: expect.any(String) })
+    expect(diffIn(picked, 'b.txt')!.text).toContain('+see')
+    // Its card in the tab opens it again on the tab it was on.
+    await t.panel(id, { action: { name: 'popout', value: { path: dir } } })
+    expect(viewsIn(await t.panel(id, undefined, REVIEW))).toContainEqual(expect.objectContaining({ type: 'segmented', value: 'files' }))
+  })
+})
+
+describe('the tab as a menu of checkouts', () => {
+  it('shows one card a checkout, and a card opens the pop-out on that checkout, keeping its file if it shows one', async () => {
+    const one = repo()
+    const two = repo()
+    writeFileSync(join(one, 'a.txt'), 'one\nONE\n')
+    writeFileSync(join(two, 'a.txt'), 'one\nTWO\n')
+    writeFileSync(join(two, 'z.txt'), 'zed\n')
+    const t = await start()
+    const id = t.create('Repos', [one, two])
+    const tab = await t.panel(id)
+    // Each checkout is a section of its own, in a stack with a loose gap, so the blocks read apart.
+    expect(tab).toMatchObject({ type: 'stack', gap: 'loose' })
+    const sections = sectionsIn(tab)
+    expect(sections.map((s) => [s.title, statusIn(s).text])).toEqual([
+      [basename(one), '1 file changed · +1 −1'],
+      [basename(two), '2 files changed · +1 −1'],
+    ])
+    const rows = sections.map((s) => reviewIn(s)!)
+    expect(rows.every((r) => r.popup === REVIEW)).toBe(true)
+    // A card opens the pop-out's review of its checkout; the side lists every checkout, that one picked.
+    const heading = (view: ExtensionView) => (viewsIn(view).find((v) => v.type === 'heading') as { text: string }).text
+    await t.panel(id, { action: rows[1]!.action! })
+    let view = await t.panel(id, undefined, REVIEW)
+    expect(heading(view)).toBe(basename(two))
+    expect(checkoutsIn(view).filter((r) => r.action?.name === 'checkout').map((r) => [r.label, !!r.selected])).toEqual([
+      [basename(one), false],
+      [basename(two), true],
+    ])
+    view = await t.panel(id, { action: { name: 'stack-tab', value: 'files' } }, REVIEW)
+    expect(diffIn(view, 'z.txt')!.text).toContain('+zed')
+    await t.panel(id, { action: rows[0]!.action! })
+    view = await t.panel(id, { action: { name: 'stack-tab', value: 'files' } }, REVIEW)
+    expect(heading(view)).toBe(basename(one))
+    expect(diffIn(view)!.text).toContain('+ONE')
+    // Its side row picks another checkout.
+    view = await t.panel(id, { action: { name: 'checkout', value: two } }, REVIEW)
+    expect(heading(view)).toBe(basename(two))
+  })
+})
+
+describe('branches as stacks in the tab', () => {
+  it('lists the repo’s branches under the folder’s card: a stack as one card, newest on top', async () => {
+    const dir = makeStackRepo(tempDir(), { stack: 4, singles: 1, localOnly: 1 })
+    const t = await start()
+    const id = t.create('Repo', [dir])
+    const view = await t.panel(id)
+    expect(textOf(view)).toEqual([
+      basename(dir),
+      'No changes',
+      'Branches',
+      'Single change 1',
+      '1 commit on main',
+      'Stack step 4: change part 4',
+      '4 branches',
+      'Only on this Mac',
+      '1 branch never pushed',
+    ])
+  })
+})
+
+describe('the stack pop-out', () => {
+  it('opens a stack from its card on the whole stack: every branch top first with its size and status, the long middle folded in the side list', async () => {
+    const dir = makeStackRepo(tempDir(), { stack: 9, checkout: 'ux/stack-5' })
+    const t = await start()
+    const id = t.create('Repo', [dir])
+    const tab = await t.panel(id)
+    const card = sectionsIn(tab).find((s) => s.title === 'Stack step 9: change part 9')!
+    expect(card).toMatchObject({ popup: STACKS, action: { name: 'stack', value: { repo: dir, group: 'stack:ux/stack-1' } } })
+    expect(card.badges).toEqual([expect.objectContaining({ text: 'you’re here' })])
+    await t.panel(id, { action: card.action! })
+    const popped = (await t.panel(id, undefined, STACKS)) as Extract<ExtensionView, { type: 'split' }>
+    expect(textOf(popped.side)[0]).toBe('Stack · 9 branches')
+    const rows = (view: ExtensionView) => viewsIn(view).flatMap((v) => (v.type === 'list' ? v.items : []))
+    // Whole stack leads and is chosen; the side folds its middle, as no branch is picked.
+    expect(rows(popped.side).map((r) => r.label)).toEqual(['Whole stack', 'Stack step 9: change part 9', 'Stack step 8: change part 8', 'Stack step 7: change part 7', '5 more branches', 'Stack step 1: change part 1'])
+    expect(rows(popped.side)[0]!.selected).toBe(true)
+    expect(popped.open).toBe(false)
+    // The whole stack, top first: each branch's place, size and status, and where the space's folder is.
+    const overview = rows(popped.main)
+    expect(overview).toHaveLength(9)
+    expect(overview[0]).toMatchObject({ label: 'Stack step 9: change part 9', description: '9 of 9 · 1 file · +1 −0 · 1 commit', badges: [{ text: 'Ready', tone: 'success' }] })
+    expect(overview[4]!.badges!.map((b) => b.text)).toEqual(['Ready', 'you’re here'])
+    expect(textOf(popped.main)).toEqual(expect.arrayContaining(['Builds on main, bottom first · 9 ready']))
+    // A row opens its branch: its Overview, with where it stands and its files.
+    const five = (await t.panel(id, { action: overview[4]!.action! }, STACKS)) as Extract<ExtensionView, { type: 'split' }>
+    expect(five.open).toBe(true)
+    expect(rows(five.side).find((r) => r.selected)).toMatchObject({ label: 'Stack step 5: change part 5', description: 'ux/stack-5' })
+    expect(textOf(five.main)).toEqual(
+      expect.arrayContaining(['Stack step 5: change part 5', 'Ready', '1 file · +1 −0 · 1 commit', 'ux/stack-5', '1 commit on ux/stack-4 · pushed, same as origin · checked out here', 'Files changed', '0 of 1 read', 'stack/part-5.txt']),
+    )
+    expect(viewsIn(five.main)).toContainEqual(expect.objectContaining({ type: 'segmented', value: 'overview', options: [expect.objectContaining({ label: 'Overview' }), expect.objectContaining({ label: 'Files 1' }), expect.objectContaining({ label: 'Commits 1' })] }))
+    // Whole stack again, then the folded middle opens.
+    await t.panel(id, { action: rows(five.side)[0]!.action! }, STACKS)
+    const top = (await t.panel(id, { action: { name: 'stack-more' } }, STACKS)) as Extract<ExtensionView, { type: 'split' }>
+    expect(rows(top.side)).toHaveLength(10)
+  })
+
+  it('reviews a branch: a summary from its commits, its files’ diffs in one scroll with read ticks and Collapse all, and each commit’s own diff', async () => {
+    const dir = repo()
+    sh(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    sh(dir, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+    sh(dir, 'switch', '-q', '-c', 'cart/savings')
+    writeFileSync(join(dir, 'a.txt'), 'one\ntwo\nsaved\n')
+    sh(dir, 'commit', '-q', '-am', 'Cart: show the savings line', '-m', 'Adds a “You saved” line under the total.\nShoppers asked for it.', '-m', 'Second paragraph stays out.')
+    writeFileSync(join(dir, 'c.txt'), 'see\n')
+    writeFileSync(join(dir, 'package-lock.json'), '{}\n')
+    sh(dir, 'add', '.')
+    sh(dir, 'commit', '-q', '-m', 'Cart: tests for the savings line')
+    sh(dir, 'switch', '-q', 'main')
+    const t = await start()
+    const id = t.create('Repo', [dir])
+    // Never pushed, it's on the Only on this Mac card.
+    await t.panel(id, { action: { name: 'stack', value: { repo: dir, group: 'local' } } })
+    const overview = (await t.panel(id, undefined, STACKS)) as Extract<ExtensionView, { type: 'split' }>
+    // A card that isn't a stack has no Whole stack: it opens on its branch, list first in a narrow pop-out.
+    expect(overview.open).toBe(false)
+    expect(textOf(overview.main)).toEqual(
+      expect.arrayContaining(['Cart: tests for the savings line', 'Not pushed', '3 files · +3 −0 · 2 commits', 'Adds a “You saved” line under the total. Shoppers asked for it.', '0 of 3 read']),
+    )
+    expect(textOf(overview.main)).not.toContain('Second paragraph stays out.')
+    // A file in Overview opens Files scrolled to it.
+    const fileRows = viewsIn(overview.main).flatMap((v) => (v.type === 'list' && v.label === 'Files changed' ? v.items : []))
+    expect(fileRows.map((r) => r.label)).toEqual(['a.txt', 'c.txt', 'package-lock.json'])
+    const files = await t.panel(id, { action: fileRows[1]!.action! }, STACKS)
+    const sections = () => sectionsIn(files)
+    expect(sections().map((s) => [s.title, s.open, s.goTo !== undefined])).toEqual([
+      ['a.txt', true, false],
+      ['c.txt', true, true],
+      // A lock file starts folded.
+      ['package-lock.json', false, false],
+    ])
+    expect(viewsIn(sections()[0]!).find((v) => v.type === 'diff')).toMatchObject({ text: expect.stringContaining('+saved') })
+    // Ticking a file read folds it and counts it; the tick is kept for the branch.
+    const tick = sections()[0]!.buttons![0] as Extract<ExtensionView, { type: 'button' }>
+    expect(tick).toMatchObject({ icon: 'check', pressed: false, label: 'Mark as read' })
+    const ticked = await t.panel(id, { action: tick.action }, STACKS)
+    expect(sectionsIn(ticked)[0]).toMatchObject({ title: 'a.txt', open: false, buttons: [expect.objectContaining({ pressed: true })] })
+    expect(textOf(ticked)).toContain('1 of 3 read')
+    expect(JSON.parse(readFileSync(join(t.garage, 'chats', id, 'branch-viewed.json'), 'utf8'))).toEqual({ [`${dir}\ncart/savings\na.txt`]: expect.any(String) })
+    // Collapse all folds every file; Expand all opens them again.
+    const foldAll = () => viewsIn(ticked).find((v) => v.type === 'button' && v.action.name === 'stack-fold-all') as Extract<ExtensionView, { type: 'button' }>
+    expect(foldAll().label).toBe('Collapse all')
+    const collapsed = await t.panel(id, { action: foldAll().action }, STACKS)
+    expect(sectionsIn(collapsed).map((s) => s.open)).toEqual([false, false, false])
+    const again = viewsIn(collapsed).find((v) => v.type === 'button' && v.action.name === 'stack-fold-all') as Extract<ExtensionView, { type: 'button' }>
+    expect(again.label).toBe('Expand all')
+    expect(sectionsIn(await t.panel(id, { action: again.action }, STACKS)).map((s) => s.open)).toEqual([true, true, true])
+    // Commits: newest first, the newest's own diff shown; picking the other shows only its change.
+    const commits = await t.panel(id, { action: { name: 'stack-tab', value: 'commits' } }, STACKS)
+    const list = viewsIn(commits).find((v) => v.type === 'list' && v.label === 'Commits') as Extract<ExtensionView, { type: 'list' }>
+    expect(list.items.map((i) => [i.label, i.selected])).toEqual([
+      ['Cart: tests for the savings line', true],
+      ['Cart: show the savings line', false],
+    ])
+    expect(diffIn(commits)!.text).toContain('+see')
+    // Each file the commit touched is a titled block of its own.
+    expect(sectionsIn(commits).map((s) => s.title)).toEqual(['c.txt', 'package-lock.json'])
+    const first = await t.panel(id, { action: list.items[1]!.action! }, STACKS)
+    expect(diffIn(first)!.text).toContain('+saved')
+    expect(diffIn(first)!.text).not.toContain('+see')
+  })
+
+  it('says a branch clashes with the one it builds on, from git alone', async () => {
+    const dir = repo()
+    sh(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    sh(dir, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+    sh(dir, 'switch', '-q', '-c', 'fix/a')
+    writeFileSync(join(dir, 'a.txt'), 'ONE\ntwo\n')
+    sh(dir, 'commit', '-q', '-am', 'Shout one')
+    sh(dir, 'update-ref', 'refs/remotes/origin/fix/a', 'HEAD')
+    sh(dir, 'switch', '-q', 'main')
+    writeFileSync(join(dir, 'a.txt'), 'uno\ntwo\n')
+    sh(dir, 'commit', '-q', '-am', 'Spanish one')
+    sh(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    const t = await start()
+    const id = t.create('Repo', [dir])
+    await t.panel(id, { action: { name: 'stack', value: { repo: dir, group: 'branch:fix/a' } } })
+    const view = await t.panel(id, undefined, STACKS)
+    expect(viewsIn(view)).toContainEqual({ type: 'badge', text: 'Clashes', tone: 'error' })
+    expect(textOf(view)).toContain('Its changes clash with main’s, so it needs updating first')
+  })
+
+  it('Try it switches the space’s folder to the branch, and the tab and pop-out follow; Delete removes a merged one', async () => {
+    const dir = makeStackRepo(tempDir(), { stack: 2, merged: 1 })
+    const t = await start()
+    const id = t.create('Repo', [dir])
+    await t.panel(id, { action: { name: 'stack', value: { repo: dir, group: 'stack:ux/stack-1' } } })
+    const before = await t.panel(id, { action: { name: 'stack-branch', value: 'ux/stack-1' } }, STACKS)
+    expect(viewsIn(before)).toContainEqual(expect.objectContaining({ type: 'button', label: 'Try it' }))
+    const after = await t.panel(id, { action: { name: 'stack-try', value: 'ux/stack-1' } }, STACKS)
+    expect(sh(dir, 'branch', '--show-current').trim()).toBe('ux/stack-1')
+    expect(viewsIn(after)).toContainEqual(expect.objectContaining({ type: 'button', label: 'You’re here', disabled: true }))
+    expect(sectionsIn(await t.panel(id)).find((s) => s.title.startsWith('Stack step 2'))!.badges).toEqual([expect.objectContaining({ text: 'you’re here' })])
+    await t.panel(id, { action: { name: 'stack', value: { repo: dir, group: 'merged' } } })
+    await t.panel(id, { action: { name: 'stack-delete', value: 'done/merged-1' } }, STACKS)
+    expect(sh(dir, 'branch', '--list', 'done/merged-1')).toBe('')
+  })
+
+  it('adds GitHub’s pull request titles, numbers and checks when gh answers, after drawing from git', async () => {
+    const dir = makeStackRepo(tempDir(), { stack: 2 })
+    const list = JSON.stringify([
+      { number: 41, title: 'Cart: totals', headRefName: 'ux/stack-1', url: 'https://x/41', statusCheckRollup: [{ conclusion: 'SUCCESS' }] },
+      { number: 42, title: 'Cart: refunds', headRefName: 'ux/stack-2', url: 'https://x/42', statusCheckRollup: [{ conclusion: 'FAILURE' }] },
+    ])
+    const t = await start(undefined, (args) => (args[1] === 'list' ? { code: 0, stdout: list, stderr: '' } : { code: 1, stdout: '', stderr: 'no pull requests found' }))
+    const id = t.create('Repo', [dir])
+    // The tab draws from git without waiting for gh (gh-extras.test.ts), then again with gh's words.
     await t.panel(id)
-    await t.panel(id, { action: { name: 'open', value: { path: dir, group: 'uncommitted', file: 'b.txt' } } })
-    await t.panel(id, { action: { name: 'popout' } })
-    const popped = await t.panel(id, undefined, 'changes-review')
-    expect(diffIn(popped)!.text).toContain('+see')
-    const open = { name: 'open', value: { path: dir, group: 'uncommitted', file: 'b.txt' } }
-    expect(diffIn(await t.panel(id, { action: open }, 'changes-review'))!.text).toContain('+see')
+    await until(() => t.ghCalls.some((c) => c[1] === 'list'))
+    await until(() => t.messages.some((m) => m.type === 'extension.panel' && m.panel === 'changes' && JSON.stringify(m.view).includes('Cart: refunds')))
+    const tab = await t.panel(id)
+    const card = sectionsIn(tab).find((s) => s.title === 'Cart: refunds')!
+    expect(card.badges).toEqual([expect.objectContaining({ text: '1 needs a look', tone: 'error' })])
+    await t.panel(id, { action: card.action! })
+    const popped = (await t.panel(id, undefined, STACKS)) as Extract<ExtensionView, { type: 'split' }>
+    const rows = viewsIn(popped.side).flatMap((v) => (v.type === 'list' ? v.items : []))
+    expect(rows.slice(1).map((r) => [r.label, r.badges?.map((b) => b.text)])).toEqual([
+      ['Cart: refunds', ['#42']],
+      ['Cart: totals', ['#41']],
+    ])
+    // The whole stack says which needs a look; the branch has its pull request's line.
+    expect(viewsIn(popped.main).flatMap((v) => (v.type === 'list' ? v.items : [])).map((r) => r.badges?.map((b) => b.text))).toEqual([
+      ['Checks failing', '#42'],
+      ['Ready', '#41'],
+    ])
+    const branch = await t.panel(id, { action: rows[1]!.action! }, STACKS)
+    expect(viewsIn(branch)).toContainEqual({ type: 'link', text: 'Pull request #42 · checks failing', url: 'https://x/42' })
+    expect(viewsIn(branch)).toContainEqual({ type: 'badge', text: 'Checks failing', tone: 'error' })
+    expect(t.ghCalls.filter((c) => c[1] === 'list')).toHaveLength(1)
+  })
+
+  it('says so when the stack’s branches are gone', async () => {
+    const dir = makeStackRepo(tempDir(), { stack: 2 })
+    const t = await start()
+    const id = t.create('Repo', [dir])
+    await t.panel(id, { action: { name: 'stack', value: { repo: dir, group: 'stack:ux/stack-1' } } })
+    sh(dir, 'branch', '-D', 'ux/stack-1', 'ux/stack-2')
+    sh(dir, 'update-ref', '-d', 'refs/remotes/origin/ux/stack-1')
+    sh(dir, 'update-ref', '-d', 'refs/remotes/origin/ux/stack-2')
+    expect(await t.panel(id, { action: { name: 'refresh' } }, REVIEW)).toBeDefined()
+    expect(await t.panel(id, undefined, STACKS)).toMatchObject({ type: 'empty', title: 'These branches are gone' })
+  })
+})
+
+describe('Collapse all in the pop-out', () => {
+  it('folds and unfolds every file of Files at once, its label following whether any is open', async () => {
+    const dir = repo()
+    writeFileSync(join(dir, 'a.txt'), 'one\nONE\n')
+    writeFileSync(join(dir, 'b.txt'), 'bee\nBEE\n')
+    const t = await start()
+    const id = t.create('Repo', [dir])
+    const foldButton = (view: ExtensionView) => viewsIn(view).find((v) => v.type === 'button' && /^(Collapse|Expand) all$/.test(v.label)) as Extract<ExtensionView, { type: 'button' }>
+    const opens = (view: ExtensionView) => sectionsIn(view).map((s) => s.open)
+    await t.panel(id, undefined, REVIEW)
+    let view = await t.panel(id, { action: { name: 'stack-tab', value: 'files' } }, REVIEW)
+    expect(foldButton(view)).toMatchObject({ label: 'Collapse all', icon: 'collapse', action: { name: 'stack-fold-all', value: true } })
+    expect(opens(view)).toEqual([true, true])
+    expect(sectionsIn(view).map((s) => [s.fold, s.key])).toEqual([['stack-fold', 'uncommitted:a.txt'], ['stack-fold', 'uncommitted:b.txt']])
+    view = await t.panel(id, { action: foldButton(view).action }, REVIEW)
+    expect(opens(view)).toEqual([false, false])
+    expect(foldButton(view)).toMatchObject({ label: 'Expand all', action: { name: 'stack-fold-all', value: false } })
+    view = await t.panel(id, { action: { name: 'stack-fold', value: { key: 'uncommitted:b.txt', open: true } } }, REVIEW)
+    expect(opens(view)).toEqual([false, true])
+    expect(foldButton(view).label).toBe('Collapse all')
+    view = await t.panel(id, { action: foldButton(view).action }, REVIEW)
+    view = await t.panel(id, { action: foldButton(view).action }, REVIEW)
+    expect(opens(view)).toEqual([true, true])
+    // The tab's cards don't fold, so it has no such button.
+    expect(viewsIn(await t.panel(id)).some((v) => v.type === 'button' && /all$/.test(v.label))).toBe(false)
   })
 })
 
@@ -628,5 +1067,66 @@ describe('settings', () => {
     const setting = createGitExtension().settings!.find((s) => s.key === 'cleanup')!
     const first = setting.description!.split(/(?<=\.) /)[0]!
     expect(first).toMatch(/^Deletes a space’s checkout and its local branch once merged; never one with uncommitted changes\.$/)
+  })
+})
+
+describe('the status line', () => {
+  const state = (over: Partial<RepoState>): RepoState => ({
+    target: { folder: '/r', path: '/r', checkout: { folder: '/r', path: '/r', branch: 'feat' } },
+    branch: 'feat',
+    base: 'main',
+    remote: true,
+    committed: [{ path: 'a.ts', added: 40, removed: 12 }],
+    uncommitted: [{ path: 'b.ts', added: 3, removed: 1, viewed: true }, { path: 'a.ts', added: 1, removed: 0 }],
+    ...over,
+  })
+
+  it('says how much changed in plain words, and where it stands only when that matters', () => {
+    // a.ts changed both committed and since counts once.
+    expect(statusLine(state({ upstream: 'origin/feat', ahead: 0, behind: 0 }))).toBe('2 files changed · +44 −13 · 1 of 3 read')
+    expect(statusLine(state({ upstream: 'origin/feat', ahead: 3, behind: 2 }))).toBe('2 files changed · +44 −13 · not pushed · behind by 2 commits · 1 of 3 read')
+    expect(statusLine(state({}))).toContain('not pushed')
+    expect(statusLine(state({ committed: [], uncommitted: [] }))).toBe('No changes')
+    expect(statusLine(state({ branch: 'HEAD', detached: 'abc1234', remote: false, committed: [], uncommitted: [] }))).toBe('No changes · no branch')
+  })
+
+  it('puts the git details on one short line under it, worded plainly', () => {
+    // Ahead and behind are already on the status line, so this line doesn't say them again.
+    expect(whereText(state({ upstream: 'origin/feat', ahead: 3, behind: 1 }))).toBe('On feat · from main')
+    expect(whereText(state({ upstream: 'origin/feat', ahead: 0, behind: 0 }))).toBe('On feat · from main · up to date with origin/feat')
+    expect(whereText(state({ branch: 'HEAD', detached: 'abc1234' }))).toBe('No branch, at abc1234 · from main')
+    // The pop-out shows it as text, never as a hover on the status line.
+    const head = checkoutHead(state({ upstream: 'origin/feat', ahead: 0, behind: 0 }))
+    expect(head[2]).toEqual({ type: 'text', text: 'On feat · from main · up to date with origin/feat', tone: 'faint', small: true })
+    expect(textOf(head[1]!)).toEqual(['2 files changed · +44 −13'])
+  })
+})
+
+describe('one list of files', () => {
+  it('sorts every changed file by path, and marks the two rows of a file changed both committed and since', () => {
+    const rows = filesOf({
+      committed: [{ path: 'b.ts', added: 1, removed: 0 }, { path: 'a.ts', added: 2, removed: 0 }],
+      uncommitted: [{ path: 'c.ts', added: 1, removed: 1 }, { path: 'a.ts', added: 1, removed: 0 }],
+    })
+    expect(rows.map((r) => [r.file.path, r.group, r.twice])).toEqual([
+      ['a.ts', 'uncommitted', true],
+      ['a.ts', 'committed', true],
+      ['b.ts', 'committed', false],
+      ['c.ts', 'uncommitted', false],
+    ])
+  })
+
+  it('lists no files in the tab: its card counts them and opens them all in the pop-out', () => {
+    const state: RepoState = {
+      target: { folder: '/r', path: '/r' },
+      branch: 'main',
+      committed: [],
+      uncommitted: ['f', 'e', 'd', 'c', 'b', 'a', 'g'].map((p) => ({ path: `${p}.ts`, added: 1, removed: 0 })),
+    }
+    const section = checkoutSection(state)
+    expect(checkoutsIn(section)).toEqual([])
+    expect(textOf(section)).toEqual(['r', '7 files changed · +7 −0'])
+    expect(section).toMatchObject({ action: { name: 'popout', value: { path: '/r' } }, popup: REVIEW })
+    expect(section.hint).toBeUndefined()
   })
 })

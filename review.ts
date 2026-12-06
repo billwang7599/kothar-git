@@ -1,6 +1,6 @@
 import type { ExtensionDiffComment, ExtensionStorage } from '@kothar/extension-api'
 
-// Review comments: the user's notes on lines of a diff in the Changes tab or its pop-out, kept as a plain JSON file in
+// Review comments: the user's notes on lines of a diff in the Git tab or its pop-out, kept as a plain JSON file in
 // the space's folder until "Send N comments" hands them all to the space's agent in one message.
 
 export const COMMENTS_FILE = 'review-comments.json'

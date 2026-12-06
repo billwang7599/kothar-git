@@ -8,7 +8,7 @@ import { createFakeAdapter, type FakeStep } from '@kothar/core/fake'
 import { startCore } from '@kothar/core/main'
 import type { Machine, SessionOptions } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
-import { cleanupCheckout, cleanupStrayWorktrees } from './cleanup.ts'
+import { cleanupCheckout, cleanupStrayWorktrees, cleanupSubagentCopies } from './cleanup.ts'
 import { createGitExtension } from './index.ts'
 
 const cleanups: (() => void | Promise<void>)[] = []
@@ -207,6 +207,8 @@ describe('after a turn, with real git', () => {
     cleanups.push(() => kothar.close(true))
     const { core } = kothar
     const handle = (m: Parameters<typeof core.handle>[0]) => core.handle(m, () => {})
+    // Merged checkouts are removed only on a separate branch: a new install edits git folders in place.
+    handle({ type: 'gitMode.set', mode: 'worktree' })
     handle({ type: 'extension.setEnabled', extensionId: 'git', enabled: true })
     if (!cleanup) handle({ type: 'extension.setValue', extensionId: 'git', key: 'cleanup', value: false })
     handle({ type: 'chat.create', name: 'Space', folders: [repo] })
@@ -346,5 +348,50 @@ describe("cleaning up an agent's other worktrees, with real git", () => {
     const remote = repoWithOrigin()
     const { space } = spaceOf(remote)
     expect(await cleanupStrayWorktrees(run, { ...space, workDir: undefined })).toEqual([])
+  })
+})
+
+describe('subagents’ copies merged outside Kothar', () => {
+  const copy = (state: 'working' | 'review' | 'kept', path = '/work/s1/repo-copy') => ({ folder: '/repo', path, branch: 'kothar/w1', from: 'main', worker: 'w1', name: 'You are TOTALS.', state })
+
+  it('removes a done, clean copy whose pull request was merged, deleting its branch with -d', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kothar-copy-')))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const fake = fakeRun({
+      'git symbolic-ref --quiet --short HEAD': 'feat/totals',
+      'git status --porcelain': '',
+      'gh pr view feat/totals --json number,state': '{"number":9,"state":"MERGED"}',
+      'git branch -d feat/totals': '',
+    })
+    const removed = await cleanupSubagentCopies(fake.run, { workerCheckouts: [copy('review', dir), copy('working', dir)] })
+    expect(removed).toEqual([{ path: dir, worker: 'w1', name: 'You are TOTALS.', branch: 'feat/totals', reason: 'its pull request #9 was merged' }])
+    expect(fake.calls.filter((c) => /worktree remove|branch -[dD]/.test(c))).toEqual([`/repo: git worktree remove ${dir}`, '/repo: git branch -d feat/totals'])
+  })
+
+  it('keeps a copy still working, with changes, not merged, gone, or once a chat starts', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kothar-copy-')))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const merged = { 'git symbolic-ref --quiet --short HEAD': 'feat/t', 'gh pr view feat/t --json number,state': '{"number":9,"state":"MERGED"}' }
+    const none = async (answers: Record<string, Answer>, copies = [copy('kept', dir)], idle = () => true) => {
+      const fake = fakeRun(answers)
+      expect(await cleanupSubagentCopies(fake.run, { workerCheckouts: copies }, idle)).toEqual([])
+      expect(fake.calls.filter((c) => /worktree remove|branch -[dD]/.test(c))).toEqual([])
+    }
+    await none({ ...merged, 'git status --porcelain': '' }, [copy('working', dir)])
+    await none({ ...merged, 'git status --porcelain': '?? new.txt' })
+    await none({ 'git symbolic-ref --quiet --short HEAD': 'feat/t', 'git status --porcelain': '', 'gh pr view feat/t --json number,state': '{"number":9,"state":"OPEN"}' })
+    await none({ ...merged, 'git status --porcelain': '' }, [copy('kept', join(dir, 'missing'))])
+    await none({ ...merged, 'git status --porcelain': '' }, [copy('kept', dir)], () => false)
+  })
+
+  it('says git kept the branch when -d refuses it, as after a squash merge', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kothar-copy-')))
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+    const fake = fakeRun({
+      'git symbolic-ref --quiet --short HEAD': 'feat/t',
+      'git status --porcelain': '',
+      'gh pr view feat/t --json number,state': '{"number":9,"state":"MERGED"}',
+    })
+    expect(await cleanupSubagentCopies(fake.run, { workerCheckouts: [copy('review', dir)] })).toEqual([expect.objectContaining({ branch: 'feat/t', branchKept: true })])
   })
 })

@@ -77,10 +77,10 @@ const find = <T extends ExtensionView['type']>(view: ExtensionView, type: T) =>
   views(view).find((v): v is Extract<ExtensionView, { type: T }> => v.type === type)
 const mainOf = (view: ExtensionView) => (view.type === 'split' ? view.main : view)
 
-describe('file links in Changes', () => {
-  it('opens the pop-out on the pop-out panel, labelled Open in Changes, only for chats with a repo', () => {
+describe('file links in Git', () => {
+  it('opens the pop-out on the pop-out panel, labelled Open in Git, only for chats with a repo', () => {
     const dir = repo()
-    expect(setup([{ path: dir, git: true }]).extension.fileOpener).toMatchObject({ label: 'Open in Changes', panel: REVIEW })
+    expect(setup([{ path: dir, git: true }]).extension.fileOpener).toMatchObject({ label: 'Open in Git', panel: REVIEW })
     expect(setup([{ path: dir, git: true }]).shown()).toBe(true)
     expect(setup([{ path: tempDir('plain'), git: false }]).shown()).toBe(false)
   })

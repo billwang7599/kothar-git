@@ -6,11 +6,9 @@ import type {
   Extension,
   ExtensionAction,
   ExtensionContext,
-  ExtensionDiffAnnotation,
   ExtensionHost,
   ExtensionListItem,
   ExtensionStorage,
-  ExtensionTone,
   ExtensionValues,
   ExtensionView,
 } from '@kothar/extension-api'
@@ -26,11 +24,38 @@ import {
   type Problem,
   type ToolOutcome,
 } from './checks.ts'
-import { cleanupCheckout, cleanupStrayWorktrees } from './cleanup.ts'
+import { cleanupCheckout, cleanupStrayWorktrees, cleanupSubagentCopies } from './cleanup.ts'
 import { repoFileOf, unchangedFileView, type LinkedFile } from './file-links.ts'
-import { annotationsOf, checksView, elsewhereView, fileProblemsView, problemComment, splitProblems, toneOf, type RepoChecks } from './problems.ts'
-import { attributeKinds, DIFF_CONTEXT, fingerprints, generatedKind, loadViewed, saveViewed, staleTicks, viewKey } from './less-noise.ts'
+import { checksView, elsewhereView, problemComment, splitProblems, toneOf, type RepoChecks } from './problems.ts'
+import { parseNumstat, type FileChange } from './numstat.ts'
 import { mayChangeRefs, rareKeyOf, refsSignature, type RareCache, type RareReads } from './rare-reads.ts'
+import { backToMain, branchActions, deleteBranch, tryIt } from './branch-actions.ts'
+import { belowOf, createBranchReads, splitDiff, summaryOf } from './branch-reads.ts'
+import { checkoutBody, checkoutTabs, sectionKeyOf, sectionOf, splitAction, type ReviewDiffs, type ReviewFile } from './checkout-review.ts'
+import {
+  branchStatus,
+  branchViewKey,
+  commitsView,
+  filesView,
+  fingerprintOf,
+  loadBranchViewed,
+  overviewView,
+  REVIEW_TABS,
+  saveBranchViewed,
+  STACK_READ_MAX,
+  stackOverview,
+  statusRow,
+  tabsView,
+  viewedFiles,
+  WHOLE_STACK,
+  wholeStackRow,
+  type ReviewTab,
+  type StackRow,
+} from './branch-review.ts'
+import { createPrLists, needALook, prBadge, prLine, type BranchPr } from './gh-extras.ts'
+import { branchesView, branchSide, groupsOf, STACKS, standsText, type BranchGroup } from './stack-view.ts'
+import { cachedStacks, type Branch, type RepoStacks, type StackCache } from './stacks.ts'
+import { attributeKinds, DIFF_CONTEXT, fingerprints, generatedKind, loadViewed, saveViewed, staleTicks, viewKey } from './less-noise.ts'
 import {
   anchorOf,
   diffRows,
@@ -38,17 +63,19 @@ import {
   reviewMessage,
   saveComments,
   SENT_FILE,
-  viewComments,
   type Group,
   type ReviewComment,
   type ReviewTarget,
 } from './review.ts'
 
-// The Changes tab shows each git folder of a space as its agents left it, and a note follows a turn that
-// changed files. Agents already use git and gh through their shell, so this adds no tools and no buttons that change
-// the repo. Its one change there is its cleanup: a checkout whose branch is merged goes (cleanup.ts). Every git and
-// gh call goes through the Machine (host.run). The user can pop the tab out into a large view (REVIEW) and write
-// comments on lines of a diff, which go to the space's agent in one message (review.ts).
+// The Git tab lists each git folder of a space as its agents left it, one block each, and a note follows a turn that
+// changed files. Each is a block of its own: a plain status line, its git details on hover. Agents already use git and gh through their shell, so this adds no tools. Under them, the
+// repo's branches as stacks (stacks.ts, stack-view.ts), which open in a pop-out (STACKS). The tab changes the repo in
+// three ways only: its cleanup (a checkout whose branch is merged goes, cleanup.ts), and the pop-out's Try it and Delete
+// (branch-actions.ts), each asked first and refusing rather than risking work. Every git and gh call goes through the
+// Machine (host.run). A checkout's card opens it in the pop-out's review (REVIEW), laid out as a
+// pull request's and as a branch's in the stack pop-out (checkout-review.ts): Overview, Files changed with Read ticks,
+// checks and comments on lines of a diff, which go to the space's agent in one message (review.ts), and Commits.
 
 export const PANEL = 'changes'
 export const REVIEW = 'changes-review'
@@ -56,7 +83,6 @@ const GIT_TIMEOUT_MS = 30_000
 const GH_TIMEOUT_MS = 15_000
 // gh asks GitHub, so a PR's status is kept this long between draws, unless the user refreshes or a turn ends.
 export const PR_TTL_MS = 60_000
-const DIFF_MAX_LINES = 800
 // A group lists at most this many files; a build folder an agent forgot to ignore can hold thousands.
 export const FILES_MAX = 200
 // While a space's agents work, its tabs are drawn again at most this often after their shell commands, edits and turn
@@ -64,23 +90,6 @@ export const FILES_MAX = 200
 export const LIVE_REFRESH_MS = 3000
 
 type Run = ExtensionHost['run']
-
-// from: a rename's old path. staged: how much of an uncommitted change is in git's index.
-export type FileChange = {
-  path: string
-  from?: string
-  added?: number
-  removed?: number
-  binary?: boolean
-  untracked?: boolean
-  staged?: 'all' | 'part'
-  // The kind of file nobody reads line by line ("lock file"), so its diff starts folded.
-  generated?: string
-  // Only whitespace changed, and whitespace changes are hidden.
-  whitespace?: boolean
-  // Marked viewed, and unchanged since.
-  viewed?: boolean
-}
 
 export type PrStatus = {
   number: number
@@ -91,8 +100,11 @@ export type PrStatus = {
 }
 
 // One git folder of a space: its checkout in the work folder, or the folder itself before the first message.
-// label: the card's title, when the folder's name isn't enough (a worker's own checkout).
-type Target = { folder: string; path: string; checkout?: Checkout; label?: string }
+// label: the card's title, when the folder's name isn't enough (a worker's own checkout). about: a subagent's whole
+// name, only when its title is shorter, for the title's hint.
+// stands: a subagent's, where its work is: still going, waiting for the user's review, or kept for later.
+// checkout.countFrom: a subagent's copy, where its own work starts (WorkerCheckoutDetail).
+type Target = { folder: string; path: string; checkout?: Checkout & { countFrom?: string }; label?: string; about?: string; stands?: 'working' | 'review' | 'kept' }
 
 export type RepoState = {
   target: Target
@@ -104,6 +116,11 @@ export type RepoState = {
   behind?: number
   // What committed changes are counted against: the branch the checkout was made from, else the default branch.
   base?: string
+  // The commit they're counted from: where base and HEAD meet, or a subagent's own start (countFrom) when Kothar
+  // knows it, so work it sits on top of that isn't its own isn't counted.
+  forkPoint?: string
+  // The commit checked out, when there is one.
+  head?: string
   remote?: boolean
   committed: FileChange[]
   uncommitted: FileChange[]
@@ -118,36 +135,6 @@ async function git(run: Run, cwd: string, args: string[], ok = [0]) {
 }
 
 const tryGit = (run: Run, cwd: string, args: string[]) => git(run, cwd, args).then((out) => out.trim(), () => undefined)
-
-const counted = (path: string, added: string, removed: string): FileChange =>
-  added === '-' ? { path, binary: true } : { path, added: Number(added), removed: Number(removed) }
-
-// git diff --numstat, plain or with -z, where a rename is "added\tremoved\t\0old\0new\0".
-export function parseNumstat(out: string): FileChange[] {
-  if (!out.includes('\0')) {
-    return out
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => {
-        const [added = '', removed = '', ...rest] = line.split('\t')
-        return counted(rest.join('\t'), added, removed)
-      })
-  }
-  const parts = out.split('\0')
-  const files: FileChange[] = []
-  for (let i = 0; i < parts.length; i++) {
-    const head = parts[i]!.match(/^\n?([-\d]+)\t([-\d]+)\t([\s\S]*)$/)
-    if (!head) continue
-    const [, added = '', removed = '', path = ''] = head
-    if (path) files.push(counted(path, added, removed))
-    else {
-      const from = parts[++i] ?? ''
-      const to = parts[++i] ?? ''
-      files.push({ ...counted(to, added, removed), from })
-    }
-  }
-  return files
-}
 
 const namesOf = (out: string) => new Set(out.split('\0').filter(Boolean))
 
@@ -186,15 +173,23 @@ export function targetsOf(host: ExtensionHost, chatId: string): Target[] {
     .map((checkout) => ({ folder: checkout.folder, path: checkout.path, checkout }))
   // Workers' own checkouts: a worker sees only its own; the space sees its own, then each worker's that's still there,
   // counted against the space's branch it merges into.
-  const workers = (space.workerCheckouts ?? [])
+  const all = space.workerCheckouts ?? []
+  const workers = all
     .filter((c) => isRepo(c.path))
-    .map(({ worker, name, state, ...checkout }) => ({
-      folder: checkout.folder,
-      path: checkout.path,
-      checkout,
-      label: `${basename(checkout.folder)} · worker ${name}${state === 'working' ? '' : state === 'kept' ? ' (kept)' : ' (to review)'}`,
-      worker,
-    }))
+    .map(({ worker, name, state, ...checkout }) => {
+      // A subagent's name is often its whole task: the title says who in a word or two, the hint the rest.
+      const where = all.filter((c) => c.worker === worker).length > 1 ? ` in ${basename(checkout.folder)}` : ''
+      const title = subagentTitle(name)
+      return {
+        folder: checkout.folder,
+        path: checkout.path,
+        checkout,
+        label: `${title}${where}`,
+        ...(title !== name.replace(/\s+/g, ' ').trim() && { about: name }),
+        stands: state,
+        worker,
+      }
+    })
   const own = workers.filter((w) => w.worker === chatId)
   if (own.length) return own.map(({ worker: _, ...target }) => target)
   // A folder of the user's that went missing still shows, to say so.
@@ -202,6 +197,18 @@ export function targetsOf(host: ExtensionHost, chatId: string): Target[] {
     .filter((f) => f.git && (!existsSync(f.path) || isRepo(f.path)) && !checkouts.some((c) => c.folder === f.path))
     .map((f) => ({ folder: f.path, path: f.path }))
   return [...checkouts, ...waiting, ...workers.map(({ worker: _, ...target }) => target)]
+}
+
+// The name a subagent's task gave it ("bill wang. You are MEMSPLIT2. Never…" or "MEMSPLIT2: Bill wants…" →
+// MEMSPLIT2), if it gave one.
+const givenName = (name: string) => name.match(/\bYou are ([\p{L}\p{N}_-]+)/u)?.[1] ?? name.match(/^\s*(\p{Lu}[\p{Lu}\p{N}_-]{2,}):\s/u)?.[1]
+
+// A subagent's card title in the tab: "MEMSPLIT2’s changes" when its task gave it a name, else its whole name (the
+// core keeps those to a line or so). Never cut: a long one wraps onto a second line. When it's shorter than the whole
+// name, the title's hint has the whole one.
+export function subagentTitle(name: string) {
+  const given = givenName(name)
+  return given ? `${given}’s changes` : name.replace(/\s+/g, ' ').trim()
 }
 
 async function defaultBranch(run: Run, cwd: string) {
@@ -274,6 +281,16 @@ async function rareReads(run: Run, path: string, branch: string | undefined, cac
 }
 
 // whitespace: count changes as git diff -w does. rare: where the reads that rarely change are kept between reads.
+// Where committed changes are counted from: where base and HEAD meet, or, for a subagent's copy, where its own work
+// starts (countFrom), when that commit is still there. A copy moved on top of other work waiting for review then counts
+// only its own; a report from before countFrom, or a start since rewritten away, counts from base as before.
+async function forkPointOf(run: Run, path: string, base: string, countFrom?: string) {
+  if (countFrom) {
+    const own = await tryGit(run, path, ['merge-base', `${countFrom}^{commit}`, 'HEAD'])
+    if (own) return own
+  }
+  return tryGit(run, path, ['merge-base', base, 'HEAD'])
+}
 
 export async function repoState(
   run: Run,
@@ -289,6 +306,7 @@ export async function repoState(
     state.branch = await branchOf(run, path)
     const { upstream, hasHead, defaultBase, remotes } = await rareReads(run, path, state.branch, options.rare)
     if (remotes) state.remote = true
+    if (hasHead) state.head = hasHead
     if (state.branch === 'HEAD' && hasHead) state.detached = hasHead.slice(0, 7)
     state.upstream = upstream
     if (state.upstream) {
@@ -298,8 +316,7 @@ export async function repoState(
     }
     const from = target.checkout?.from
     const base = from && from !== state.branch ? from : defaultBase
-    const forkPoint =
-      hasHead && base && base !== state.branch ? await tryGit(run, path, ['merge-base', base, 'HEAD']) : undefined
+    const forkPoint = hasHead && base && base !== state.branch ? await forkPointOf(run, path, base, target.checkout?.countFrom) : undefined
     const hide = options.whitespace === true
     const [committed, tracked, staged, unstaged, untracked, prStatus, committedW, trackedW] = await Promise.all([
       base && forkPoint ? git(run, path, [...NUMSTAT, forkPoint, 'HEAD']) : undefined,
@@ -313,6 +330,7 @@ export async function repoState(
     ])
     if (base && committed !== undefined) {
       state.base = base
+      state.forkPoint = forkPoint
       state.committed = parseNumstat(committed)
       if (committedW !== undefined) state.committed = withoutWhitespace(state.committed, parseNumstat(committedW))
     }
@@ -344,7 +362,12 @@ export async function repoState(
 }
 
 export type { Group } from './review.ts'
+export { parseNumstat, type FileChange } from './numstat.ts'
 type Selected = { path: string; group: Group; file: string }
+
+// What a chat's Git pop-out reviews: the checkout (its path), its tab, the commit picked in Commits, the user's
+// folds in Files by section key, and the file to scroll to there, with a key that's new each time the user asks.
+export type CheckoutOpen = { path?: string; tab?: ReviewTab; commit?: string; folds?: Map<string, boolean>; goTo?: { file: string; key: string } }
 
 // whitespace: leave out changes only in whitespace (git diff -w).
 export async function diffOf(run: Run, state: RepoState, group: Group, file: string, whitespace = false) {
@@ -356,103 +379,22 @@ export async function diffOf(run: Run, state: RepoState, group: Group, file: str
   // A rename's diff needs both paths, or git sees only a new file.
   const paths = change.from ? [change.from, file] : [file]
   if (group === 'uncommitted') return git(run, path, ['diff', ...flags, '--find-renames', 'HEAD', '--', ...paths])
-  const forkPoint = (await git(run, path, ['merge-base', state.base!, 'HEAD'])).trim()
+  const forkPoint = state.forkPoint ?? (await git(run, path, ['merge-base', state.base!, 'HEAD'])).trim()
   return git(run, path, ['diff', ...flags, '--find-renames', forkPoint, 'HEAD', '--', ...paths])
 }
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
 
-const countsOf = (file: FileChange) =>
-  file.binary ? 'binary' : file.untracked ? 'new' : file.whitespace ? 'whitespace only' : `+${file.added} −${file.removed}`
-
-const GENERATED_HINT = 'Its diff starts folded: lock and generated files are rarely worth reading line by line'
-const VIEWED_HINT = 'You marked it viewed. The mark clears if the file changes again'
-
-function fileItem(state: RepoState, group: Group, file: FileChange, selected?: Selected, comments = 0, popup = false, problems: Pick<Problem, 'severity'>[] = []): ExtensionListItem {
-  const counts = countsOf(file)
-  const value = { path: state.target.path, group, file: file.path }
-  const marks: NonNullable<ExtensionListItem['badges']> = []
-  if (problems.length) marks.push({ text: countText(problems), tone: toneOf(problems), hint: 'Problems the checks found in this file' })
-  if (file.generated) marks.push({ text: file.generated, tone: 'muted', hint: GENERATED_HINT })
-  if (file.staged === 'all') marks.push({ text: 'staged', tone: 'muted', hint: 'Staged for the next commit' })
-  if (file.staged === 'part') marks.push({ text: 'partly staged', tone: 'muted', hint: 'Some of its changes are staged for the next commit' })
-  if (comments > 0) marks.push({ text: `${comments}`, tone: 'accent', hint: plural(comments, 'comment') })
-  const badges = marks.length ? { badges: marks } : {}
-  const label = file.from ? `${file.from} → ${file.path}` : file.path
-  const button = viewedButton(file, value)
-  // The tab is a menu: a file's row opens its diff in the pop-out, never under the row.
-  if (popup) {
-    return { key: `${group}:${file.path}`, label, path: true, detail: counts, ...badges, action: { name: 'review', value }, popup: REVIEW, hint: 'Open the diff', button }
-  }
-  const open = selected?.path === state.target.path && selected.group === group && selected.file === file.path
-  return {
-    key: `${group}:${file.path}`,
-    label,
-    path: true,
-    detail: counts,
-    selected: open,
-    ...badges,
-    action: { name: 'open', value },
-    hint: 'Show the diff',
-    button,
-  }
-}
-
-// A row's Viewed toggle, after GitHub's per-file checkbox; its label is its state, so the row needs no viewed badge.
-function viewedButton(file: FileChange, value: Selected): NonNullable<ExtensionListItem['button']> {
-  return file.viewed
-    ? { label: '✓ Viewed', action: { name: 'viewed', value }, hint: `${file.path} is viewed. Click to mark it not viewed` }
-    : { label: 'Mark viewed', action: { name: 'viewed', value }, hint: `Mark ${file.path} viewed (V in its diff). The mark clears if the file changes again` }
-}
-
-const PR_TONES: Record<string, ExtensionTone> = { OPEN: 'success', MERGED: 'accent', CLOSED: 'faint' }
-const CHECK_TONES: Record<NonNullable<PrStatus['checks']>, ExtensionTone> = {
-  passing: 'success',
-  failing: 'error',
-  running: 'warning',
-}
-
-// A diff, or why it couldn't be read.
-export type Diff = string | { error: string }
-
-// popup: file rows open their diffs in the pop-out rather than below them.
-// checks: the repo's check results and run, for counts, the run's lines and problems in files the change didn't touch.
-export type RepoViewOptions = { comments?: ReviewComment[]; diffKey?: string; popup?: boolean; checks?: RepoChecks }
-
-export const diffKeyOf = (s: Selected) => `${s.path}\n${s.group}\n${s.file}`
-
-// The diff of the file open in a panel, with its comments and the actions to add, edit and delete them. open: its
-// lines open in the user's editor.
-// annotations: the file's problems, drawn under their lines.
-// goTo: the line a file link named, to scroll to.
-export function diffView(
-  selected: Selected,
-  diff: string,
-  comments: ReviewComment[],
-  fill = false,
-  open = false,
-  annotations?: ExtensionDiffAnnotation[],
-  goTo?: { key: string; line: number },
-): ExtensionView {
-  const mine = comments.filter((c) => c.path === selected.path && c.group === selected.group && c.file === selected.file)
-  return {
-    type: 'diff',
-    key: diffKeyOf(selected),
-    text: diff,
-    comments: viewComments(diffRows(diff), mine),
-    comment: 'comment',
-    remove: 'uncomment',
-    maxLines: DIFF_MAX_LINES,
-    ...(fill && { fill }),
-    ...(open && { open: 'edit' }),
-    ...(annotations && {
-      annotations,
-      annotationButton: { label: 'Comment', action: 'problem-comment', hint: 'Add it to your review comments on this line, to send with the rest' },
-      jump: 'jump',
-    }),
-    viewed: 'viewed',
-    ...(goTo && { goTo }),
-  }
+// Every changed file of a checkout as one list, by path: uncommitted and committed alike. A file changed both ways has a
+// row for each, uncommitted first, since each has its own diff.
+export function filesOf(state: Pick<RepoState, 'uncommitted' | 'committed'>): { group: Group; file: FileChange; twice: boolean }[] {
+  const committed = new Set(state.committed.map((f) => f.path))
+  const uncommitted = new Set(state.uncommitted.map((f) => f.path))
+  const rows = [
+    ...state.uncommitted.slice(0, FILES_MAX).map((file) => ({ group: 'uncommitted' as const, file, twice: committed.has(file.path) })),
+    ...state.committed.slice(0, FILES_MAX).map((file) => ({ group: 'committed' as const, file, twice: uncommitted.has(file.path) })),
+  ]
+  return rows.sort((a, b) => a.file.path.localeCompare(b.file.path) || (a.group === 'uncommitted' ? -1 : 1))
 }
 
 // What a repo with nothing to review says, and what fills it.
@@ -465,76 +407,143 @@ export function noChanges(state: Pick<RepoState, 'base'>): ExtensionView {
   }
 }
 
-// A repo's header: its branch, where it stands against its upstream, and its pull request and CI.
-function badgesOf(state: RepoState, comments: number, problems: Pick<Problem, 'severity'>[] = []): NonNullable<ExtensionListItem['badges']> {
-  const { target } = state
-  const badges: NonNullable<ExtensionListItem['badges']> = []
-  if (state.detached) {
-    badges.push({ text: `detached at ${state.detached}`, tone: 'warning', hint: 'No branch is checked out' })
-  } else if (state.branch) {
-    const hint = target.checkout ? undefined : 'Not checked out yet: this is the folder itself'
-    badges.push({ text: state.branch, tone: 'normal', ...(hint && { hint }) })
+// How much a checkout changed: its files, each counted once though changed both committed and since, and its lines.
+export function totalsOf(state: Pick<RepoState, 'uncommitted' | 'committed'>) {
+  const all = [...state.uncommitted, ...state.committed]
+  return {
+    files: new Set(all.map((f) => f.path)).size,
+    added: all.reduce((n, f) => n + (f.added ?? 0), 0),
+    removed: all.reduce((n, f) => n + (f.removed ?? 0), 0),
   }
+}
+
+// Where a checkout stands, in a few plain words, only when it matters to the user: no branch, commits nobody else has
+// yet, or commits on the remote it hasn't got.
+export function standingOf(state: RepoState): string[] {
+  const words: string[] = []
+  if (state.detached) words.push('no branch')
   const { upstream, ahead, behind } = state
   if (upstream) {
-    if (ahead) badges.push({ text: `↑${ahead}`, hint: `${plural(ahead, 'commit')} not pushed to ${upstream}` })
-    if (behind) {
-      badges.push({ text: `↓${behind}`, tone: 'warning', hint: `${plural(behind, 'commit')} on ${upstream} not here` })
-    }
+    if (ahead) words.push('not pushed')
+    if (behind) words.push(`behind by ${plural(behind, 'commit')}`)
   } else if (state.remote && state.branch && state.branch !== 'HEAD' && state.committed.length) {
-    badges.push({ text: 'Not pushed', tone: 'faint', hint: 'The branch has commits and no upstream' })
+    words.push('not pushed')
   }
-  if (state.pr) {
-    badges.push({ text: state.pr.state.toLowerCase(), tone: PR_TONES[state.pr.state] ?? 'muted' })
-    if (state.pr.checks) badges.push({ text: `CI ${state.pr.checks}`, tone: CHECK_TONES[state.pr.checks] })
-  }
-  if (comments) badges.push({ text: plural(comments, 'comment'), tone: 'accent', hint: 'Not sent yet' })
-  if (problems.length) badges.push({ text: countText(problems), tone: toneOf(problems), hint: 'Problems the checks found in this repo' })
+  return words
+}
+
+// The git details the status line leaves out, as one short line under it: the branch, what changes count against,
+// and its remote when it's up to date with it (the status line says when it's ahead or behind).
+export function whereText(state: RepoState): string {
+  const words: string[] = []
+  if (state.detached) words.push(`No branch, at ${state.detached}`)
+  else if (state.branch) words.push(`On ${state.branch}${state.target.checkout ? '' : ' in the folder itself'}`)
+  if (state.base) words.push(`from ${state.base}`)
+  const { upstream, ahead, behind } = state
+  if (upstream && !ahead && !behind) words.push(`up to date with ${upstream}`)
+  return words.join(' · ')
+}
+
+// The read ticks, counted over the files a panel lists.
+const readOf = (state: RepoState) => {
   const files = [...state.uncommitted.slice(0, FILES_MAX), ...state.committed.slice(0, FILES_MAX)]
-  const viewed = files.filter((f) => f.viewed).length
-  if (viewed) badges.push({ text: `${viewed} of ${files.length} viewed`, tone: viewed === files.length ? 'success' : 'muted', hint: VIEWED_HINT })
+  return { read: files.filter((f) => f.viewed).length, of: files.length }
+}
+
+// A checkout's one status line: how much changed, where it stands when that matters, and how much the user has read.
+export function statusLine(state: RepoState): string {
+  const { files, added, removed } = totalsOf(state)
+  if (!files) return ['No changes', ...standingOf(state)].join(' · ')
+  const { read, of } = readOf(state)
+  return [`${plural(files, 'file')} changed`, `+${added} −${removed}`, ...standingOf(state), ...(read ? [`${read} of ${of} read`] : [])].join(' · ')
+}
+
+const PR_WORDS: Record<string, string> = { OPEN: 'open', MERGED: 'merged', CLOSED: 'closed', DRAFT: 'draft' }
+
+// The pull request worth a line: an open one, or one just merged (its checkout goes at the next cleanup). A closed one
+// isn't: gh still finds the branch's last PR after it's closed, and a line pointing at a dead PR only misleads.
+export const shownPr = (pr: PrStatus | undefined) => (pr && pr.state !== 'CLOSED' ? pr : undefined)
+
+// The pull request, in words: "Pull request #763 · open · checks passing".
+export function prText(pr: PrStatus) {
+  const state = PR_WORDS[pr.state] ?? pr.state.toLowerCase()
+  const checks = pr.checks ? [`checks ${pr.checks}`] : []
+  return [`Pull request #${pr.number}`, ...(state ? [state] : []), ...checks].join(' · ')
+}
+
+// A subagent's work, as the first mark on its block: whether it waits for the user, in a word or two.
+const STANDS: Record<NonNullable<Target['stands']>, NonNullable<ExtensionListItem['badges']>[number]> = {
+  review: { text: 'waiting for your review', tone: 'accent' },
+  working: { text: 'still working', tone: 'muted' },
+  kept: { text: 'kept for later', tone: 'faint' },
+}
+
+// What to do with a finished subagent's work, said once in the pop-out under its status, not on hover.
+const DECIDE = {
+  review: 'Merge, Squash, Keep or Discard it under its report in the chat.',
+  kept: 'Merge, Squash or Discard it under its report in the chat.',
+}
+
+// What needs the user, as marks on a checkout's header: a subagent's work waiting for review, comments not sent yet
+// and problems the checks found.
+function marksOf(comments: number, problems: Pick<Problem, 'severity'>[] = [], checking = false, stands?: Target['stands']): NonNullable<ExtensionListItem['badges']> {
+  const badges: NonNullable<ExtensionListItem['badges']> = stands ? [STANDS[stands]] : []
+  if (comments) badges.push({ text: plural(comments, 'comment'), tone: 'accent', hint: 'Not sent yet' })
+  if (problems.length) badges.push({ text: countText(problems), tone: toneOf(problems), hint: 'Found by the checks' })
+  if (checking) badges.push({ text: 'checking', tone: 'muted' })
   return badges
 }
 
-export function repoView(state: RepoState, selected?: Selected, diff?: Diff, options: RepoViewOptions = {}): ExtensionView {
+// A checkout's title, and its hint only when the title cuts a subagent's name short.
+const titleOf = (target: Target) => ({ title: target.label ?? basename(target.folder), ...(target.about && { hint: target.about }) })
+
+// The review's head, as a pull request's: the checkout's name, what needs the user and how big it is in one line, the
+// git details under it, and its pull request.
+export function checkoutHead(state: RepoState, options: { comments?: number; problems?: Pick<Problem, 'severity'>[]; checking?: boolean; commits?: number } = {}): ExtensionView[] {
+  const { title } = titleOf(state.target)
+  const marks = marksOf(options.comments ?? 0, options.problems, options.checking, state.target.stands)
+  const { files, added, removed } = totalsOf(state)
+  const size = files ? [`${plural(files, 'file')} changed`, `+${added} −${removed}`] : ['No changes']
+  const line = [...size, ...(options.commits ? [plural(options.commits, 'commit')] : []), ...standingOf(state)].join(' · ')
+  const where = whereText(state)
+  const pr = shownPr(state.pr)
+  return [
+    { type: 'heading', text: title },
+    { type: 'row', children: [...marks.map((m): ExtensionView => ({ type: 'badge', text: m.text, tone: m.tone ?? 'muted' })), { type: 'text', text: line, tone: 'muted', small: true }] },
+    ...(where ? [{ type: 'text' as const, text: where, tone: 'faint' as const, small: true }] : []),
+    ...(pr ? [{ type: 'link' as const, text: prText(pr), url: pr.url }] : []),
+  ]
+}
+
+// What to do with a subagent's finished work, for its review's Overview.
+export const decideOf = (target: Pick<Target, 'stands'>) => (target.stands && target.stands !== 'working' ? DECIDE[target.stands] : undefined)
+
+// The tab's card for a checkout: its name and marks, one status line and its pull request. The tab is a summary: the
+// whole card is one button that opens the checkout's files and diffs in the pop-out, where they're read, ticked off and
+// commented on. Each is a section of its own, so a space with several checkouts reads as separate blocks. What the
+// card has no paragraph on hover: its name, marks and status line are on it, and the rest (the folder, the branch, what
+// each mark means) is in the pop-out it opens. Its title's hint is only a subagent's whole name, when the title is shorter.
+export function checkoutSection(state: RepoState, options: { comments?: ReviewComment[]; checks?: RepoChecks } = {}): Extract<ExtensionView, { type: 'section' }> {
   const { target } = state
-  const title = target.label ?? basename(target.folder)
-  const hint = target.label ? `${title}\n${target.path}` : target.path
-  if (state.error) {
-    return { type: 'section', title, hint, children: [{ type: 'text', text: state.error, tone: 'error', small: true }] }
-  }
+  const { title, hint } = titleOf(target)
+  if (state.error) return { type: 'section', title, ...(hint && { hint }), children: [{ type: 'text', text: state.error, tone: 'error', small: true }] }
   const comments = (options.comments ?? []).filter((c) => c.path === target.path)
-  const children: ExtensionView[] = []
-  if (state.pr) children.push({ type: 'link', text: `#${state.pr.number} ${state.pr.title}`, url: state.pr.url })
   const checks = options.checks ?? {}
-  const changed = new Set([...state.uncommitted, ...state.committed].map((f) => f.path))
-  const { byFile, elsewhere } = splitProblems(checks.progress ? undefined : checks.results, changed)
-  const inChanged = [...byFile.values()].reduce((n, list) => n + list.length, 0)
-  children.push(...checksView(target.path, checks, inChanged))
-  const group = (name: Group, heading: string, files: FileChange[]) => {
-    if (!files.length) return
-    children.push({ type: 'text', text: heading, tone: 'muted', small: true })
-    const shown = files.slice(0, FILES_MAX)
-    const count = (file: string) => comments.filter((c) => c.group === name && c.file === file).length
-    const problemsIn = (file: string) => (byFile.get(file) ?? []).map((p) => p.problem)
-    children.push({ type: 'list', label: heading, items: shown.map((f) => fileItem(state, name, f, selected, count(f.path), options.popup, problemsIn(f.path))) })
-    if (files.length > shown.length) {
-      children.push({ type: 'text', text: `and ${plural(files.length - shown.length, 'more file')}`, tone: 'muted', small: true })
-    }
-    const open = !options.popup && selected?.path === target.path && selected.group === name
-    if (!open || diff === undefined || !shown.some((f) => f.path === selected.file)) return
-    if (typeof diff !== 'string') {
-      children.push({ type: 'text', text: diff.error, tone: 'error', small: true })
-      return
-    }
-    children.push(diff.trim() ? diffView(selected, diff, comments) : { type: 'empty', text: 'No diff' })
+  const problems = checks.progress ? [] : (checks.results?.problems ?? [])
+  const badges = marksOf(comments.length, problems, !!checks.progress, target.stands)
+  const pr = shownPr(state.pr)
+  return {
+    type: 'section',
+    title,
+    ...(hint && { hint }),
+    ...(badges.length && { badges }),
+    action: { name: 'popout', value: { path: target.path } },
+    popup: REVIEW,
+    children: [
+      { type: 'text', text: statusLine(state), tone: 'muted', small: true },
+      ...(pr ? [{ type: 'text' as const, text: prText(pr), tone: 'muted' as const, small: true }] : []),
+    ],
   }
-  group('uncommitted', 'Uncommitted', state.uncommitted)
-  group('committed', `Committed since ${state.base}`, state.committed)
-  if (!state.uncommitted.length && !state.committed.length) children.push(noChanges(state))
-  children.push(...elsewhereView(target.path, elsewhere, checks.stale))
-  const all = checks.progress ? [] : (checks.results?.problems ?? [])
-  return { type: 'section', title, hint, badges: badgesOf(state, comments.length, all), children }
 }
 
 // path → numstat line, and HEAD: enough to tell which files a turn touched.
@@ -572,11 +581,12 @@ export function noteText(counts: { branch: string; files: number }[]) {
 
 export function createGitExtension(options: { now?: () => number } = {}): Extension {
   const now = options.now ?? Date.now
-  // Per chat and panel (the tab and its pop-out each have their own, keyed by keyOf): the file open, what the panel last
-  // showed, so opening a file's diff draws from it instead of reading every repo again, and the diff it showed, which a
-  // comment's line indexes refer to.
-  const selected = new Map<string, Selected>()
-  const shownDiffs = new Map<string, { selected: Selected; text: string }>()
+  // Per chat, what its Git pop-out reviews (CheckoutOpen), and per panel the file diffs it last showed by section
+  // key, which a comment's line indexes refer to.
+  const checkoutOpen = new Map<string, CheckoutOpen>()
+  const shownDiffs = new Map<string, { path: string; diffs: Map<string, string> }>()
+  // A checkout's committed diff, by its fork point and HEAD: commits never change, so it's read once.
+  const committedDiffs = new Map<string, Promise<Map<string, string>>>()
   const prs = new Map<string, { at: number; status?: PrStatus }>()
   const before = new Map<string, Map<string, Snapshot>>()
   const shownStates = new Map<string, RepoState[]>()
@@ -594,8 +604,6 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
   const rare: RareCache = new Map()
   // Per chat, its running shell commands that call git or gh.
   const gitting = new Map<string, Set<string>>()
-  // Per panel, the lock and generated files the user unfolded, by diffKeyOf.
-  const unfolded = new Map<string, Set<string>>()
   // Per space, its checks running: each repo's tools' progress, and how to stop them all.
   const checkRuns = new Map<string, { stop: () => void; progress: Map<string, RepoChecks['progress']>; names: Map<string, string[]> }>()
   // Comments deleted lately, by id, with where they stood, so Undo can put one back.
@@ -603,6 +611,379 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
   // Per chat, the file a link in it opened in the pop-out, until the user picks another there.
   const linked = new Map<string, LinkedFile>()
   let links = 0
+  // Per repo folder, its branches as stacks, kept until a ref moves (stacks.ts): shared by every tab of every chat.
+  const stackCache: StackCache = new Map()
+
+  // The tab's Branches part: each git folder of the space once, read from the space's own copy of it. A subagent's tab
+  // shows only its own copy, so it has none. Branches git can't read are left out, not shown as an error: the
+  // checkout's card above already says what's wrong.
+  // Per repo, its open pull requests from gh, an optional extra read in the background (gh-extras.ts).
+  const prLists = createPrLists(checksOf, now, PR_TTL_MS)
+  // When gh answers with something new, the chat's tab and pop-out draw again; the tab from the state it showed.
+  const prsFor = (host: ExtensionHost, chatId: string, repo: string) =>
+    prLists.prsOf(host.run, repo, () => {
+      if (!host.chat(chatId)) return
+      reuse.add(keyOf(chatId, PANEL))
+      host.refresh(chatId)
+    })
+  // A branch's name in words: its pull request's title when gh found one, else its newest commit's.
+  const titleWith = (prs: Map<string, BranchPr> | undefined) => (b: Branch) => prs?.get(b.name)?.title || b.subject || b.name
+
+  const branchesFor = async (host: ExtensionHost, chatId: string, states: RepoState[]): Promise<ExtensionView[]> => {
+    const own = new Map<string, RepoState>()
+    for (const s of states) if (!s.target.stands && !s.error && !own.has(s.target.folder)) own.set(s.target.folder, s)
+    // A lone branch checked out in a folder that has a card above (the space's or a subagent's) isn't listed twice.
+    const hidden = new Set(states.map((s) => s.target.path))
+    const several = own.size > 1
+    const parts = await Promise.all(
+      [...own.values()].map((s) =>
+        cachedStacks(host.run, s.target.path, stackCache).then(
+          (stacks) => {
+            // gh only for a repo that has branches to show.
+            const prs = groupsOf(stacks, hidden).length ? prsFor(host, chatId, s.target.path) : undefined
+            return branchesView(stacks, {
+              hidden,
+              title: titleWith(prs),
+              badges: (group) => needALook(group, prs),
+              ...(several && { repo: basename(s.target.folder) }),
+              open: (group) => ({ action: { name: 'stack', value: { repo: s.target.path, group: group.key } }, popup: STACKS }),
+            })
+          },
+          () => [],
+        ),
+      ),
+    )
+    return parts.flat()
+  }
+
+  // Per chat, the stack its pop-out shows: the repo it was read from, the card's group, the branch picked (none: a
+  // stack's Whole stack), whether the user opened the folded middle of a long run, and the branch's review: its tab,
+  // the commit picked in Commits, the user's folds in Files and the file to scroll to there.
+  type StackOpen = {
+    repo: string
+    group: string
+    branch?: string
+    opened?: boolean
+    // The user picked Whole stack: a narrow pop-out shows it, as it shows a picked branch.
+    whole?: boolean
+    tab?: ReviewTab
+    commit?: string
+    folds?: Map<string, boolean>
+    goTo?: { file: string; key: string }
+  }
+  const stackOpen = new Map<string, StackOpen>()
+  const branchReads = createBranchReads()
+  let goTos = 0
+
+  // The group a pop-out shows, as the tab drew it. A branch merged or deleted since leaves its group; the pop-out then
+  // shows the group the chosen branch is in now, if it's still anywhere.
+  const groupFor = (host: ExtensionHost, chatId: string, open: StackOpen, stacks: RepoStacks): BranchGroup | undefined => {
+    const groups = groupsOf(stacks, new Set(targetsOf(host, chatId).map((t) => t.path)))
+    return groups.find((g) => g.key === open.group) ?? (open.branch ? groups.find((g) => g.branches.some((b) => b.name === open.branch)) : undefined)
+  }
+
+  // An agent is working in the chat's space: its lead or any subagent isn't idle. Try it waits for them.
+  const spaceBusy = (host: ExtensionHost, chatId: string) => {
+    const space = host.space(chatId)
+    if (!space) return false
+    return host.chats().some((c) => (c.id === space.id || c.parentId === space.id) && c.status !== 'idle')
+  }
+
+  const messageOf = (error: unknown, repo: string) => ({ error: errorText(error instanceof Error ? error.message : String(error), repo) })
+
+  // A branch's commits and files, counted from the branch below it.
+  const readsOf = (repo: string, stacks: RepoStacks, branch: Branch, run: ExtensionHost['run']) => {
+    const below = belowOf(stacks, branch)
+    return (below || branch.merged ? branchReads.reads(run, repo, below, branch.tip) : Promise.reject(new Error('no main branch to count from'))).catch((error: unknown) =>
+      messageOf(error, repo),
+    )
+  }
+
+  // What a branch needs before it goes in: whether it clashes with the one below, its pull request's checks, pushed.
+  const statusOf = async (run: ExtensionHost['run'], repo: string, stacks: RepoStacks, branch: Branch, prs: Map<string, BranchPr> | undefined) => {
+    const below = belowOf(stacks, branch)
+    const clash = below && !branch.merged ? await branchReads.clash(run, repo, below, branch.tip) : undefined
+    const pr = prs?.get(branch.name)
+    return branchStatus(branch, { ...(clash !== undefined && { clash }), ...(pr && { pr }), below: branch.parent ?? stacks.baseName, ...(stacks.baseName && { baseName: stacks.baseName }) })
+  }
+
+  // The stack's overview: each branch's size and status, read a few at a time, for the top STACK_READ_MAX.
+  const stackRows = async (host: ExtensionHost, repo: string, stacks: RepoStacks, group: BranchGroup, prs: Map<string, BranchPr> | undefined): Promise<StackRow[]> => {
+    const rows: StackRow[] = group.branches.map((branch) => ({ branch }))
+    const todo = rows.slice(0, STACK_READ_MAX)
+    let next = 0
+    const worker = async () => {
+      while (next < todo.length) {
+        const row = todo[next++]!
+        const reads = await readsOf(repo, stacks, row.branch, host.run)
+        if (!('error' in reads)) row.reads = reads
+        row.status = await statusOf(host.run, repo, stacks, row.branch, prs)
+      }
+    }
+    await Promise.all(Array.from({ length: 6 }, worker))
+    return rows
+  }
+
+  const stackPanel = async (host: ExtensionHost, chat: ChatDetail): Promise<ExtensionView> => {
+    const open = stackOpen.get(chat.id)
+    const gone: ExtensionView = { type: 'empty', title: 'Nothing to show', text: 'Open a stack from the Git tab to see its branches here.' }
+    if (!open) return gone
+    let stacks: RepoStacks
+    try {
+      stacks = await cachedStacks(host.run, open.repo, stackCache)
+    } catch (error) {
+      return { type: 'empty', title: 'Couldn’t read the branches', text: errorText(error instanceof Error ? error.message : String(error), open.repo) }
+    }
+    const group = groupFor(host, chat.id, open, stacks)
+    if (!group) return { type: 'empty', title: 'These branches are gone', text: 'They were merged or deleted since. The Git tab shows what’s left.' }
+    open.group = group.key
+    const prs = prsFor(host, chat.id, open.repo)
+    const title = titleWith(prs)
+    const chosen = group.branches.find((b) => b.name === open.branch)
+    // A stack opens on its Whole stack until the user picks a branch; anything else on its branch here, or its newest.
+    const whole = group.kind === 'stack' && !chosen
+    const branch = chosen ?? group.branches.find((b) => b.here) ?? group.branches[0]!
+    const side = branchSide(group, whole ? undefined : branch.name, !!open.opened, {
+      title,
+      badges: (b) => {
+        const pr = prs?.get(b.name)
+        return pr ? [prBadge(pr)] : []
+      },
+      ...(group.kind === 'stack' && { lead: wholeStackRow(group, whole) }),
+    })
+    if (whole) {
+      const rows = await stackRows(host, open.repo, stacks, group, prs)
+      const main = stackOverview(group, rows, { title, pr: (b) => prs?.get(b.name), ...(stacks.baseName && { baseName: stacks.baseName }) })
+      return { type: 'split', open: !!open.whole, side, main }
+    }
+    // The user picked a branch: a narrow pop-out shows it, with Back to the list. Else the list comes first.
+    const picked = !!chosen
+    const below = belowOf(stacks, branch)
+    const tab = open.tab ?? 'overview'
+    const reads = await readsOf(open.repo, stacks, branch, host.run)
+    const status = await statusOf(host.run, open.repo, stacks, branch, prs)
+    const ok = 'error' in reads ? undefined : reads
+    // Files and the read count need the whole diff; Commits needs only the picked commit's.
+    const diffs = ok && below && tab !== 'commits' ? await branchReads.diffs(host.run, open.repo, below, branch.tip).catch((error: unknown) => messageOf(error, open.repo)) : undefined
+    const storage = storageOf(host, chat.id)
+    const diffMap = diffs && !('error' in diffs) ? diffs : undefined
+    const read = viewedFiles(storage ? loadBranchViewed(storage) : {}, open.repo, branch.name, diffMap)
+    let body: ExtensionView[]
+    if (!ok) body = [{ type: 'text', text: `Couldn’t read the branch: ${(reads as { error: string }).error}`, tone: 'error', small: true }]
+    else if (!ok.commits.length && !ok.files.length) body = [{ type: 'empty', text: branch.merged ? 'Its work is already in the main branch.' : 'It adds nothing yet.' }]
+    else if (tab === 'files') body = filesView(ok, { repo: open.repo, branch, diffs, read, folds: open.folds ?? new Map(), ...(open.goTo && { goTo: open.goTo }) })
+    else if (tab === 'commits') {
+      const sha = ok.commits.find((c) => c.sha === open.commit)?.sha ?? ok.commits[0]?.sha
+      const diff = sha ? await branchReads.commit(host.run, open.repo, sha).catch((error: unknown) => messageOf(error, open.repo)) : undefined
+      body = commitsView(ok, sha, diff)
+    } else body = overviewView(ok, { status, summary: summaryOf(ok.commits), stands: standsText(branch, stacks), read })
+    const main: ExtensionView = {
+      type: 'stack',
+      gap: 'normal',
+      children: [
+        { type: 'heading', text: title(branch) },
+        statusRow(status, ok),
+        { type: 'text', text: branch.name, mono: true, small: true, copy: true },
+        ...prLine(branch, prs),
+        { type: 'row', justify: 'between', children: [tabsView(tab, ok), { type: 'row', children: branchActions(branch, stacks, open.repo, spaceBusy(host, chat.id)) }] },
+        ...body,
+      ],
+    }
+    return { type: 'split', open: picked, side, main }
+  }
+
+  const stackAction = async (action: ExtensionAction, chat: ChatDetail, host: ExtensionHost) => {
+    // Only the pop-out changes: the tab draws from what it last showed.
+    const redraw = () => {
+      reuse.add(keyOf(chat.id, PANEL))
+      host.refresh(chat.id)
+    }
+    const value = action.value
+    if (action.name === 'stack') {
+      const { repo, group } = (value ?? {}) as { repo?: unknown; group?: unknown }
+      if (typeof repo !== 'string' || typeof group !== 'string') return
+      stackOpen.set(chat.id, { repo, group })
+      return
+    }
+    const open = stackOpen.get(chat.id)
+    if (!open) return
+    // The branch the pop-out shows now, and its reads, for the actions that need them.
+    const shown = async () => {
+      const stacks = await cachedStacks(host.run, open.repo, stackCache)
+      const group = groupFor(host, chat.id, open, stacks)
+      const branch = group?.branches.find((b) => b.name === open.branch) ?? group?.branches.find((b) => b.here) ?? group?.branches[0]
+      const below = branch && belowOf(stacks, branch)
+      const reads = branch ? await readsOf(open.repo, stacks, branch, host.run) : undefined
+      return { branch, below, reads: reads && !('error' in reads) ? reads : undefined }
+    }
+    if (action.name === 'stack-branch' && typeof value === 'string') {
+      stackOpen.set(chat.id, { repo: open.repo, group: open.group, branch: value, ...(open.opened && { opened: true }), ...(open.tab && { tab: open.tab }) })
+      redraw()
+    } else if (action.name === WHOLE_STACK) {
+      stackOpen.set(chat.id, { repo: open.repo, group: open.group, whole: true, ...(open.opened && { opened: true }), ...(open.tab && { tab: open.tab }) })
+      redraw()
+    } else if (action.name === 'stack-more') {
+      open.opened = true
+      redraw()
+    } else if (action.name === 'stack-tab' && REVIEW_TABS.includes(value as ReviewTab)) {
+      open.tab = value as ReviewTab
+      open.goTo = undefined
+      redraw()
+    } else if ((action.name === 'stack-goto' || action.name === 'stack-file') && typeof value === 'string') {
+      // A file in Overview: Files, scrolled to it, open.
+      open.tab = 'files'
+      open.goTo = { file: value, key: `${value}\n${++goTos}` }
+      ;(open.folds ??= new Map()).set(value, true)
+      redraw()
+    } else if (action.name === 'stack-fold') {
+      const { key, open: unfolded } = (value ?? {}) as { key?: unknown; open?: unknown }
+      if (typeof key !== 'string' || typeof unfolded !== 'boolean') return
+      ;(open.folds ??= new Map()).set(key, unfolded)
+      // A file folded in place needs no redraw; one opened past the budget needs its diff.
+      if (unfolded) redraw()
+    } else if (action.name === 'stack-fold-all' && typeof value === 'boolean') {
+      const { reads } = await shown()
+      open.folds = new Map((reads?.files ?? []).map((f) => [f.path, !value]))
+      open.goTo = undefined
+      redraw()
+    } else if (action.name === 'stack-viewed' && typeof value === 'string') {
+      const storage = storageOf(host, chat.id)
+      const { branch, below } = await shown()
+      if (!storage || !branch || !below) return
+      const diff = (await branchReads.diffs(host.run, open.repo, below, branch.tip)).get(value)
+      if (diff === undefined) return
+      const viewed = loadBranchViewed(storage)
+      const id = branchViewKey(open.repo, branch.name, value)
+      if (viewed[id] === fingerprintOf(diff)) delete viewed[id]
+      else viewed[id] = fingerprintOf(diff)
+      saveBranchViewed(storage, viewed)
+      // Ticked, it folds away; unticked, it opens again: the user's own fold for it gives way.
+      open.folds?.delete(value)
+      if (open.goTo?.file === value) open.goTo = undefined
+      redraw()
+    } else if (action.name === 'stack-commit' && typeof value === 'string') {
+      open.commit = value
+      redraw()
+    } else if (['stack-try', 'stack-delete', 'stack-terminal', 'stack-main'].includes(action.name)) {
+      const stacks = await cachedStacks(host.run, open.repo, stackCache)
+      const branch = typeof value === 'string' ? stacks.byName.get(value) : undefined
+      if (action.name === 'stack-terminal') return host.openTerminal(branch?.worktree ?? open.repo)
+      // What git said no to shows as Kothar's notice; the folder is as it was.
+      if (action.name === 'stack-main') await backToMain(host.run, open.repo, stacks.baseName ?? 'main', spaceBusy(host, chat.id))
+      else if (!branch) throw new Error('That branch is gone. The pop-out shows what’s left')
+      else if (action.name === 'stack-try') await tryIt(host.run, open.repo, branch, spaceBusy(host, chat.id))
+      else {
+        await deleteBranch(host.run, open.repo, branch, stacks.baseName)
+        open.branch = undefined
+        open.goTo = undefined
+        open.folds = undefined
+      }
+      // The folder's branch or the repo's branches changed: every tab showing the repo reads it again.
+      stackCache.delete(open.repo)
+      forgetPath(open.repo)
+      forgetRare(open.repo)
+      host.refresh(chat.id)
+    }
+  }
+
+  // The Git pop-out: the space's checkouts down the side, and the one picked reviewed as a pull request is, in
+  // Overview, Files changed and Commits (checkout-review.ts). Every card of the tab opens it on its own checkout.
+  const reviewPanel = async (host: ExtensionHost, chat: ChatDetail): Promise<ExtensionView> => {
+    const key = keyOf(chat.id, REVIEW)
+    const { states, whitespace } = await panelState(host, chat, REVIEW)
+    const comments = commentsFor(host, chat.id, states)
+    const { checks, running } = await checksNow(host, chat.id, states)
+    const open = checkoutOpen.get(chat.id) ?? {}
+    const state = states.find((s) => s.target.path === open.path) ?? states.find((s) => totalsOf(s).files > 0) ?? states[0]
+    if (state) checkoutOpen.set(chat.id, { ...open, path: state.target.path })
+    const problemsOf = (s: RepoState) => {
+      const c = checks.get(s.target.path)
+      return c?.progress ? [] : (c?.results?.problems ?? [])
+    }
+    // As every library popup's side list: the one main action, then the rarer ones in ⋯, Refresh as an icon; then the
+    // checkouts, each with its status line.
+    const side: ExtensionView = {
+      type: 'stack',
+      gap: 'normal',
+      children: [
+        { type: 'row', justify: 'between', children: [{ type: 'row', children: sendButton(comments.length) }, { type: 'row', children: [refreshButton, moreMenu(running, whitespace)] }] },
+        {
+          type: 'list',
+          label: 'Checkouts',
+          items: states.map((s): ExtensionListItem => {
+            const { title, hint } = titleOf(s.target)
+            const badges = marksOf(comments.filter((c) => c.path === s.target.path).length, problemsOf(s), !!checks.get(s.target.path)?.progress, s.target.stands)
+            return {
+              key: s.target.path,
+              label: title,
+              wrap: true,
+              ...(hint && { hint }),
+              description: s.error ?? statusLine(s),
+              ...(badges.length && { badges }),
+              selected: s === state,
+              action: { name: 'checkout', value: s.target.path },
+            }
+          }),
+        },
+      ],
+    }
+    const picked = !!open.path
+    if (!state) return { type: 'split', side, main: { type: 'empty', title: 'No changes', text: 'Nothing has changed in this space’s git folders.' } }
+    const { path } = state.target
+    // A file link opened a file with no changes: it shows as it is.
+    const link = linked.get(chat.id)
+    const rows = filesOf(state)
+    if (link && link.path === path && !rows.some((r) => r.file.path === link.file)) {
+      return { type: 'split', side, open: true, main: unchangedFileView(link, state.target.label ?? basename(state.target.folder)) }
+    }
+    if (state.error) return { type: 'split', side, open: picked, main: { type: 'stack', gap: 'normal', children: [...checkoutHead(state), { type: 'text', text: state.error, tone: 'error', small: true }] } }
+    // Its own commits: from where its work starts (a subagent's own start) to HEAD.
+    const own = state.forkPoint && state.head && state.committed.length ? await branchReads.reads(host.run, path, state.forkPoint, state.head).catch(() => undefined) : undefined
+    const commits = own?.commits ?? []
+    const commitCount = commits.length + (own?.more ?? 0)
+    const tab: ReviewTab = open.tab === 'commits' && !commits.length ? 'overview' : (open.tab ?? 'overview')
+    const c = checks.get(path) ?? {}
+    const changedFiles = new Set(rows.map((r) => r.file.path))
+    const { byFile, elsewhere } = splitProblems(c.progress ? undefined : c.results, changedFiles)
+    const inChanged = [...byFile.values()].reduce((n, list) => n + list.length, 0)
+    const diffs = tab === 'files' ? await readReviewDiffs(host, state, rows, whitespace) : undefined
+    if (diffs && !('error' in diffs)) shownDiffs.set(key, { path, diffs })
+    else if (tab === 'files') shownDiffs.delete(key)
+    const sha = tab === 'commits' ? (commits.find((x) => x.sha === open.commit)?.sha ?? commits[0]?.sha) : undefined
+    const commitDiff = sha ? await branchReads.commit(host.run, path, sha).catch((error: unknown) => messageOf(error, path)) : undefined
+    const line = link && link.path === path && link.line ? rows.find((r) => r.file.path === link.file) : undefined
+    const body = checkoutBody({
+      path,
+      tab,
+      rows,
+      more: Math.max(0, state.uncommitted.length - FILES_MAX) + Math.max(0, state.committed.length - FILES_MAX),
+      commits,
+      moreCommits: own?.more ?? 0,
+      summary: summaryOf(commits),
+      ...(decideOf(state.target) && { decide: decideOf(state.target) }),
+      checks: [...checksView(path, c, inChanged), ...elsewhereView(path, elsewhere, c.stale)],
+      problems: byFile,
+      stale: !!c.stale,
+      comments: comments.filter((x) => x.path === path),
+      diffs,
+      folds: open.folds ?? new Map(),
+      ...(open.goTo && { goTo: open.goTo }),
+      ...(line && link?.line && { line: { file: sectionKeyOf(line.group, line.file.path), key: link.key, line: link.line } }),
+      onDisk: (file) => existsSync(join(path, file)),
+      ...(sha && { commit: { sha, diff: commitDiff } }),
+      empty: noChanges(state),
+    })
+    const main: ExtensionView = {
+      type: 'stack',
+      gap: 'normal',
+      children: [
+        ...checkoutHead(state, { comments: comments.filter((x) => x.path === path).length, problems: problemsOf(state), checking: !!c.progress, commits: commitCount }),
+        ...(rows.length || commits.length ? [checkoutTabs(tab, totalsOf(state).files, commitCount)] : []),
+        ...body,
+      ],
+    }
+    return { type: 'split', side, open: picked, main }
+  }
 
   const spaceIdOf = (host: ExtensionHost, chatId: string) => host.space(chatId)?.id
 
@@ -700,7 +1081,10 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     return found
   }
 
-  const checksButton = (running: boolean): ExtensionView =>
+  const refreshButton: Extract<ExtensionView, { type: 'button' }> = { type: 'button', label: 'Refresh', icon: 'refresh', variant: 'ghost', action: { name: 'refresh' } }
+
+  // The tab's quiet Run checks (Stop checks while they run), on its title line, as the pop-out's ⋯ has them.
+  const checksButton = (running: boolean): Extract<ExtensionView, { type: 'button' }> =>
     running
       ? { type: 'button', label: 'Stop checks', variant: 'ghost', action: { name: 'stop-checks' }, hint: 'Keeps what they found so far' }
       : {
@@ -711,6 +1095,27 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
           hint: 'The repo’s own linters and type checkers',
         }
 
+  // The Git pop-out's rarer actions: run or stop the checks, and whether whitespace-only changes show.
+  const moreMenu = (running: boolean, hidesWhitespace: boolean): ExtensionView => ({
+    type: 'menu',
+    label: 'More for Git',
+    items: [
+      running
+        ? { label: 'Stop checks', action: { name: 'stop-checks' }, hint: 'Keeps what they found so far' }
+        : {
+            label: 'Run checks',
+            action: { name: 'checks' },
+            hint: 'The repo’s own linters and type checkers',
+          },
+      { type: 'divider' },
+      {
+        label: 'Hide whitespace-only changes',
+        checked: hidesWhitespace,
+        action: { name: 'whitespace', value: !hidesWhitespace },
+        hint: 'Like git diff -w, for this space',
+      },
+    ],
+  })
 
   // Problems become review comments on their lines: one (by its index), a file's, or every changed file's of a repo.
   const commentProblems = async (host: ExtensionHost, chatId: string, key: string, path: string, pickProblem: (p: Problem, index: number) => boolean) => {
@@ -759,12 +1164,14 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     for (const target of targetsOf(host, chatId)) {
       forgetPath(target.path)
       forgetRare(target.path)
+      stackCache.delete(target.path)
+      prLists.forget(target.path)
     }
   }
   const forgetRare = (path: string) => {
     for (const key of rare.keys()) if (key.startsWith(rareKeyOf(path, ''))) rare.delete(key)
   }
-  const readKeyOf = (target: Target, whitespace: boolean) => `${target.path}\n${target.checkout?.from ?? ''}\n${whitespace}`
+  const readKeyOf = (target: Target, whitespace: boolean) => `${target.path}\n${target.checkout?.from ?? ''}\n${target.checkout?.countFrom ?? ''}\n${whitespace}`
   // A repo's state for a panel: the one read lately if there is one, else a new read the next panel shares. Each panel
   // gets its own copy (it marks Read ticks on it), with its own target, whose label and hint are per chat.
   const readRepo = (host: ExtensionHost, target: Target, whitespace: boolean): Promise<RepoState> => {
@@ -796,6 +1203,14 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         const text = `Removed the checkout of ${result.branch}${where}: ${result.reason}${kept}`
         if (host.chat(space.id)) host.note(space.id, text, { panel: PANEL })
         forget(host, space.id)
+        host.refresh(space.id)
+      }
+      // Subagents' copies whose branch was merged outside Kothar (on GitHub, say): done, clean, and merged.
+      for (const copy of await cleanupSubagentCopies(host.run, space, idle).catch(() => [])) {
+        const kept = copy.branchKept ? `; its branch ${copy.branch} stays, since git wouldn’t delete it` : ''
+        if (host.chat(space.id)) host.note(space.id, `Removed a subagent’s copy of ${copy.branch}: ${copy.reason}${kept}`, { panel: PANEL })
+        forgetPath(copy.path)
+        forgetRare(copy.path)
         host.refresh(space.id)
       }
       // Other worktrees in the work folder, one repo at a time across spaces, since they share its worktree list.
@@ -854,13 +1269,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
 
   const hidesWhitespace = (host: ExtensionHost, chatId: string) => host.spaceValues(chatId).hideWhitespace === true
 
-  const readDiff = (host: ExtensionHost, state: RepoState, pick: Selected, whitespace = false): Promise<Diff> =>
-    diffOf(host.run, state, pick.group, pick.file, whitespace).catch((e) => ({
-      error: `Couldn’t read the diff: ${errorText(String(e?.message ?? e), state.target.path)}`,
-    }))
-
-  // What a panel shows: every repo's state (kept from its last draw after a click that only opens a file), the file open
-  // and its diff.
+  // What a panel shows: every repo's state, kept from its last draw after a click that changes only what's shown.
   const panelState = async (host: ExtensionHost, chat: ChatDetail, panel: string) => {
     const key = keyOf(chat.id, panel)
     const targets = targetsOf(host, chat.id)
@@ -873,22 +1282,42 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     const viewed = storage ? loadViewed(storage) : {}
     for (const state of states) [...state.uncommitted, ...state.committed].forEach((f) => delete f.viewed)
     if (storage && Object.keys(viewed).length) await markViewed(host, storage, viewed, states)
-    let pick = selected.get(key)
-    const picked = pick && states.find((s) => s.target.path === pick!.path)
-    // A file that left its group (committed, reverted, its checkout gone) closes.
-    if (pick && !picked?.[pick.group].some((f) => f.path === pick!.file)) {
-      selected.delete(key)
-      pick = undefined
-    }
-    const diff = picked && pick && !folded(key, picked, pick) ? await readDiff(host, picked, pick, whitespace) : undefined
-    if (pick && typeof diff === 'string') shownDiffs.set(key, { selected: pick, text: diff })
-    else shownDiffs.delete(key)
-    return { states, pick, picked: pick ? picked : undefined, diff, whitespace }
+    return { states, whitespace }
   }
 
-  // A lock or generated file stays folded in a panel until the user opens it there.
-  const folded = (key: string, state: RepoState, pick: Selected) =>
-    !!state[pick.group].find((f) => f.path === pick.file)?.generated && !unfolded.get(key)?.has(diffKeyOf(pick))
+  // Every listed file's diff of a checkout, by section key: its committed work from where it starts (kept, as commits
+  // never change), and what isn't committed yet against HEAD, new files included.
+  const readReviewDiffs = async (host: ExtensionHost, state: RepoState, rows: ReviewFile[], whitespace: boolean): Promise<ReviewDiffs> => {
+    const { path } = state.target
+    const flags = ['-c', 'core.quotePath=false', 'diff', `-U${DIFF_CONTEXT}`, ...(whitespace ? ['-w'] : []), '--find-renames']
+    try {
+      const diffs = new Map<string, string>()
+      const committed = rows.some((r) => r.group === 'committed') && state.forkPoint && state.head
+      if (committed) {
+        const id = `${path}\n${state.forkPoint}\n${state.head}\n${whitespace}`
+        let read = committedDiffs.get(id)
+        if (!read) {
+          read = git(host.run, path, [...flags, state.forkPoint!, state.head!, '--']).then(splitDiff)
+          read.catch(() => committedDiffs.get(id) === read && committedDiffs.delete(id))
+          committedDiffs.set(id, read)
+          if (committedDiffs.size > 32) committedDiffs.delete(committedDiffs.keys().next().value!)
+        }
+        for (const [file, text] of await read) diffs.set(sectionKeyOf('committed', file), text)
+      }
+      const tracked = rows.some((r) => r.group === 'uncommitted' && !r.file.untracked) && state.head
+      if (tracked) for (const [file, text] of splitDiff(await git(host.run, path, [...flags, 'HEAD', '--']))) diffs.set(sectionKeyOf('uncommitted', file), text)
+      const untracked = rows.filter((r) => r.file.untracked)
+      await Promise.all(
+        untracked.map(async (r) => {
+          const text = await diffOf(host.run, state, 'uncommitted', r.file.path, whitespace).catch(() => undefined)
+          if (text) diffs.set(sectionKeyOf('uncommitted', r.file.path), text)
+        }),
+      )
+      return diffs
+    } catch (error) {
+      return { error: errorText(error instanceof Error ? error.message : String(error), path) }
+    }
+  }
 
   // Marks the files the user ticked viewed, and drops the ticks of files that changed since or left the list.
   const markViewed = async (host: ExtensionHost, storage: ExtensionStorage, viewed: Record<string, string>, states: RepoState[]) => {
@@ -962,138 +1391,104 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     }
   }
 
-  // The file as it is on disk, if it's still there: what Open in editor opens.
-  const onDisk = (pick: Selected) => {
-    const path = join(pick.path, pick.file)
-    return existsSync(path) ? path : undefined
-  }
-
-  // The open file's name, with its Viewed tick and Open in editor.
-  // problems: how many the checks found in the file, offered as comments.
-  const fileHeader = (pick: Selected, state: RepoState, change: FileChange, problems = 0): ExtensionView => ({
-    type: 'row',
-    justify: 'between',
-    children: [
-      {
-        type: 'text',
-        text: change.from ? `${change.from} → ${pick.file}` : pick.file,
-        mono: true,
-        hint: `${state.target.label ?? basename(state.target.folder)} · ${pick.group}`,
-      },
-      {
-        type: 'row',
-        justify: 'end',
-        children: [
-          ...(problems
-            ? [
-                {
-                  type: 'button',
-                  label: problems === 1 ? 'Comment on the problem' : `Comment on all ${problems}`,
-                  variant: 'ghost',
-                  action: { name: 'problems-comment', value: { path: pick.path, file: pick.file } },
-                  hint: 'Make this file’s problems review comments on their lines. Send then sends them with the rest.',
-                } satisfies ExtensionView,
-              ]
-            : []),
-          {
-            type: 'button',
-            label: change.viewed ? '✓ Viewed' : 'Mark as viewed',
-            variant: change.viewed ? 'normal' : 'ghost',
-            action: { name: 'viewed', value: { ...pick } },
-            hint: change.viewed ? 'Viewed. Click or press V to mark it not viewed' : 'Tick it off (V). The mark clears if the file changes again',
-          },
-          ...(onDisk(pick)
-            ? [
-                {
-                  type: 'button',
-                  label: 'Open in editor',
-                  variant: 'ghost',
-                  action: { name: 'edit', value: { ...pick } },
-                  hint: 'Open the file in your editor. To open it at a line, click the line’s number, or press O on it',
-                } satisfies ExtensionView,
-              ]
-            : []),
-        ],
-      },
-    ],
-  })
-
+  // A file's pick from its section key, in the checkout the pop-out reviews.
   const pickOf = (value: unknown): Selected | undefined => {
     const { path, group, file } = (value ?? {}) as { path?: unknown; group?: unknown; file?: unknown }
     if (typeof path !== 'string' || typeof file !== 'string' || (group !== 'uncommitted' && group !== 'committed')) return undefined
     return { path, group, file }
   }
+  const pickIn = (chatId: string, sectionKey: string | undefined): Selected | undefined => {
+    const path = checkoutOpen.get(chatId)?.path ?? shownDiffs.get(keyOf(chatId, REVIEW))?.path
+    const section = sectionKey ? sectionOf(sectionKey) : undefined
+    return path && section ? { path, ...section } : undefined
+  }
+
+  // Opens the pop-out's review on a checkout: on its Overview, or on Files scrolled to one of its files.
+  const reviewOn = (chatId: string, path: string, file?: { group: Group; file: string }) => {
+    const was = checkoutOpen.get(chatId)
+    const same = was?.path === path
+    const next: CheckoutOpen = { path, ...(same && was?.folds && { folds: was.folds }), tab: file ? 'files' : same ? (was?.tab ?? 'overview') : 'overview' }
+    if (file) {
+      const section = sectionKeyOf(file.group, file.file)
+      next.goTo = { file: section, key: `${section}\n${++goTos}` }
+      ;(next.folds ??= new Map()).set(section, true)
+    }
+    checkoutOpen.set(chatId, next)
+  }
 
   const panelAction = async (action: ExtensionAction, chat: ChatDetail, { host, values }: ExtensionContext, panel: string) => {
     const key = keyOf(chat.id, panel)
-    if (['open', 'review', 'popout', 'jump'].includes(action.name)) linked.delete(chat.id)
-    if (action.name === 'checks') {
+    // A file's diff actions name the file after an @ (checkout-review.ts).
+    const { name, key: section } = splitAction(action.name)
+    if (['open', 'review', 'popout', 'jump', 'checkout'].includes(name)) linked.delete(chat.id)
+    // Only the pop-out's review changed: draw it from the state already shown.
+    const redraw = () => {
+      reuse.add(key)
+      host.refresh(chat.id)
+    }
+    if (name === 'checks') {
       const only = (action.value as { path?: unknown } | null)?.path
       startChecks(host, chat.id, values, typeof only === 'string' ? only : undefined)
       return
     }
-    if (action.name === 'stop-checks') {
+    if (name === 'whitespace') {
+      host.setSpaceValue(chat.id, 'hideWhitespace', action.value === true)
+      host.refresh(chat.id)
+      return
+    }
+    if (name === 'stop-checks') {
       const spaceId = spaceIdOf(host, chat.id)
       if (spaceId) checkRuns.get(spaceId)?.stop()
       return
     }
-    if (action.name === 'open-problem') {
+    if (name === 'open-problem') {
       const { path, file, line } = (action.value ?? {}) as { path?: unknown; file?: unknown; line?: unknown }
       if (typeof path !== 'string' || typeof file !== 'string') return
       await host.openInEditor(chat.id, join(path, file), typeof line === 'number' && line > 0 ? line : undefined)
       return
     }
-    if (action.name === 'problems-comment') {
+    if (name === 'problems-comment') {
       const { path, file } = (action.value ?? {}) as { path?: unknown; file?: unknown }
       if (typeof path !== 'string') return
       await commentProblems(host, chat.id, key, path, (p) => file === undefined || p.file === file)
       return
     }
-    if (action.name === 'problem-comment') {
-      const pick = selected.get(key)
+    if (name === 'problem-comment') {
+      const path = pickIn(chat.id, section)?.path ?? checkoutOpen.get(chat.id)?.path
       const index = Number(action.value)
-      if (!pick || !Number.isInteger(index)) return
-      await commentProblems(host, chat.id, key, pick.path, (_, i) => i === index)
+      if (!path || !Number.isInteger(index)) return
+      await commentProblems(host, chat.id, key, path, (_, i) => i === index)
       return
     }
-    if (action.name === 'jump') {
+    if (name === 'jump') {
+      // N past a file's last problem: Files scrolls to the next file with problems (Shift+N, the previous).
       const by = (action.value as { by?: unknown } | null)?.by === -1 ? -1 : 1
-      const storage = storageOf(host, chat.id)
-      const states = shownStates.get(key) ?? []
-      if (!storage) return
-      const { checks } = await checksNow(host, chat.id, states)
-      const files = states.flatMap((s) => {
-        const c = checks.get(s.target.path)
-        if (!c?.results || c.stale) return []
-        const with_ = new Set(c.results.problems.map((p) => p.file))
-        return (['uncommitted', 'committed'] as const).flatMap((group) => s[group].filter((f) => with_.has(f.path)).map((f) => ({ path: s.target.path, group, file: f.path })))
-      })
-      const open = selected.get(key)
-      const at = files.findIndex((f) => open && f.path === open.path && f.group === open.group && f.file === open.file)
-      const next = files[at < 0 ? (by === 1 ? 0 : files.length - 1) : at + by]
+      const open = checkoutOpen.get(chat.id)
+      const state = shownStates.get(key)?.find((s) => s.target.path === open?.path)
+      if (!open || !state) return
+      const { checks } = await checksNow(host, chat.id, [state])
+      const c = checks.get(state.target.path)
+      if (!c?.results || c.stale) return
+      const withProblems = new Set(c.results.problems.map((p) => p.file))
+      const keys = filesOf(state).filter((r) => withProblems.has(r.file.path)).map((r) => sectionKeyOf(r.group, r.file.path))
+      const at = keys.indexOf(open.goTo?.file ?? '')
+      const next = keys[at < 0 ? (by === 1 ? 0 : keys.length - 1) : at + by]
       if (!next) return
-      selected.set(key, next)
-      reuse.add(key)
-      host.refresh(chat.id)
+      const pick = sectionOf(next)!
+      reviewOn(chat.id, state.target.path, pick)
+      redraw()
       return
     }
-    if (action.name === 'unfold') {
-      const pick = pickOf(action.value)
-      if (!pick) return
-      unfolded.set(key, (unfolded.get(key) ?? new Set()).add(diffKeyOf(pick)))
-      reuse.add(key)
-      host.refresh(chat.id)
-      return
-    }
-    if (action.name === 'edit') {
-      const pick = pickOf(action.value) ?? selected.get(key)
+    if (name === 'edit') {
+      const pick = pickIn(chat.id, section) ?? pickOf(action.value)
       if (!pick) return
       const line = Number((action.value as { line?: unknown } | null)?.line)
       await host.openInEditor(chat.id, join(pick.path, pick.file), Number.isInteger(line) && line > 0 ? line : undefined)
       return
     }
-    if (action.name === 'viewed') {
-      const pick = pickOf(action.value) ?? selected.get(key)
+    if (name === 'viewed') {
+      // A file's Read tick, from its section's button (its pick as the value) or V in its diff (its key in the name).
+      const pick = pickOf(action.value) ?? pickIn(chat.id, section)
       const storage = storageOf(host, chat.id)
       if (!pick || !storage) return
       const viewed = loadViewed(storage)
@@ -1101,59 +1496,74 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
       if (viewed[id] !== undefined) delete viewed[id]
       else viewed[id] = (await fingerprints(host.run, pick.path, pick.group, [pick.file])).get(pick.file) ?? 'gone'
       saveViewed(storage, viewed)
+      // Ticked, it folds away; unticked, it opens again: the user's own fold for it gives way.
+      const open = checkoutOpen.get(chat.id)
+      if (open?.path === pick.path) {
+        const at = sectionKeyOf(pick.group, pick.file)
+        open.folds?.delete(at)
+        if (open.goTo?.file === at) open.goTo = undefined
+      }
       redrawSpace(host, chat.id)
       return
     }
-    if (action.name === 'refresh') {
+    if (name === 'refresh') {
       forget(host, chat.id)
       if (cleansUp(values)) await sweep(host, chat)
       // The other panel reads git again too, next time it draws.
       host.refresh(chat.id)
       return
     }
-    if (action.name === 'popout') {
-      // The tab's Pop out: the pop-out opens on the file open in the tab, else on the first of the repo it was for.
-      const path = (action.value as { path?: unknown } | null)?.path
-      const tab = selected.get(keyOf(chat.id, PANEL))
-      const into = keyOf(chat.id, REVIEW)
-      if (tab && (path === undefined || tab.path === path)) selected.set(into, tab)
-      else if (typeof path === 'string') {
-        const state = shownStates.get(key)?.find((s) => s.target.path === path)
-        const group = state?.uncommitted.length ? 'uncommitted' : 'committed'
-        const file = state?.[group][0]
-        if (file) selected.set(into, { path, group, file: file.path })
-        else selected.delete(into)
-      }
-      reuse.add(key)
-      host.refresh(chat.id)
+    if (name === 'popout' || name === 'checkout') {
+      // A checkout's card in the tab, or its row in the pop-out's side list: the pop-out reviews it.
+      const path = name === 'checkout' ? action.value : (action.value as { path?: unknown } | null)?.path
+      if (typeof path !== 'string') return
+      reviewOn(chat.id, path)
+      redraw()
       return
     }
-    if (action.name === 'review') {
-      // A file's row in the tab: the pop-out opens on that file.
-      const value = action.value as { path?: unknown; group?: unknown; file?: unknown } | null
-      const { path, group, file } = value ?? {}
-      if (typeof path !== 'string' || typeof file !== 'string' || (group !== 'uncommitted' && group !== 'committed')) return
-      selected.set(keyOf(chat.id, REVIEW), { path, group, file })
-      reuse.add(key)
-      host.refresh(chat.id)
+    if (name === 'review' || name === 'open') {
+      // A file: the pop-out reviews its checkout, on Files, scrolled to it.
+      const pick = pickOf(action.value)
+      if (!pick) return
+      reviewOn(chat.id, pick.path, pick)
+      redraw()
       return
     }
-    if (action.name === 'open') {
-      const value = action.value as { path?: unknown; group?: unknown; file?: unknown } | null
-      const { path, group, file } = value ?? {}
-      const known = group === 'uncommitted' || group === 'committed'
-      if (typeof path !== 'string' || typeof file !== 'string' || !known) return
-      const open = selected.get(key)
-      const same = open?.path === path && open.group === group && open.file === file
-      // In the pop-out a file stays open; the tab's second click folds its diff away.
-      if (same && panel === PANEL) selected.delete(key)
-      else selected.set(key, { path, group, file })
-      reuse.add(key)
+    const open = checkoutOpen.get(chat.id)
+    if (name === 'stack-tab' && open && REVIEW_TABS.includes(action.value as ReviewTab)) {
+      open.tab = action.value as ReviewTab
+      open.goTo = undefined
+      redraw()
+      return
+    }
+    if (name === 'stack-goto' && open && typeof action.value === 'string' && sectionOf(action.value)) {
+      reviewOn(chat.id, open.path!, sectionOf(action.value))
+      redraw()
+      return
+    }
+    if (name === 'stack-fold' && open) {
+      const { key: at, open: unfolded } = (action.value ?? {}) as { key?: unknown; open?: unknown }
+      if (typeof at !== 'string' || typeof unfolded !== 'boolean') return
+      ;(open.folds ??= new Map()).set(at, unfolded)
+      // A file folded in place needs no redraw; one opened past the budget needs its diff.
+      if (unfolded) redraw()
+      return
+    }
+    if (name === 'stack-fold-all' && open && typeof action.value === 'boolean') {
+      const state = shownStates.get(key)?.find((s) => s.target.path === open.path)
+      open.folds = new Map((state ? filesOf(state) : []).map((r) => [sectionKeyOf(r.group, r.file.path), !action.value]))
+      open.goTo = undefined
+      redraw()
+      return
+    }
+    if (name === 'stack-commit' && open && typeof action.value === 'string') {
+      open.commit = action.value
+      redraw()
       return
     }
     const storage = storageOf(host, chat.id)
     if (!storage) return
-    if (action.name === 'comment') {
+    if (name === 'comment') {
       const value = action.value as { id?: unknown; start?: unknown; end?: unknown; text?: unknown } | null
       const text = typeof value?.text === 'string' ? value.text.trim() : ''
       if (!text) return
@@ -1168,11 +1578,13 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         else found.text = text
       } else {
         const shown = shownDiffs.get(key)
-        if (!shown) throw new Error('That diff isn’t open any more')
-        const at = anchorOf(diffRows(shown.text), Number(value?.start), Number(value?.end))
+        const pick = shown && section ? sectionOf(section) : undefined
+        const diff = pick && shown!.diffs.get(section!)
+        if (!pick || diff === undefined) throw new Error('That diff isn’t open any more')
+        const at = anchorOf(diffRows(diff), Number(value?.start), Number(value?.end))
         if (!at) throw new Error('Those lines can’t take a comment')
         const id = `c${host.now().getTime().toString(36)}${Math.random().toString(36).slice(2, 6)}`
-        comments.push({ id, ...shown.selected, ...at, text, at: host.now().toISOString() })
+        comments.push({ id, path: shown!.path, ...pick, ...at, text, at: host.now().toISOString() })
       }
       saveComments(storage, comments)
       redrawSpace(host, chat.id)
@@ -1210,8 +1622,9 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     id: 'git',
     name: 'Git',
     description:
-      'A Changes tab for spaces with git folders: each checkout’s branch, how far it is from its upstream, the files ' +
-      'changed with their diffs, and its pull request if gh is signed in. Read-only.',
+      'A Git tab for spaces with git folders: one row a checkout, with its branch, how far it is from its upstream, ' +
+      'how much changed and its pull request if gh is signed in, which opens a review of it like a pull request’s. ' +
+      'Under them, the repo’s branches as stacks, each opening in a pop-out where you can try a branch or delete one.',
     enabledByDefault: true,
     settings: [
       {
@@ -1221,8 +1634,8 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
           'Deletes a space’s checkout and its local branch once merged; never one with uncommitted changes. After a ' +
           'turn, a checkout goes once its branch’s pull request is merged, or the branch is merged into the default ' +
           'branch and deleted on the remote. Never your own checkout or one in use by a running chat. The next message ' +
-          'makes a fresh checkout. Other worktrees an agent made in the space’s work folder go too, once their branch ' +
-          'is merged and deleted on the remote.',
+          'makes a fresh checkout. Other copies an agent made in the space’s work folder go too, once their branch ' +
+          'is merged and deleted on the remote, and so does a finished subagent’s own copy once its pull request is merged.',
         type: 'boolean',
         default: true,
       },
@@ -1239,7 +1652,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
       {
         key: 'checkAfterTurn',
         label: 'Run checks after each turn',
-        description: 'After a turn that changed files, Changes runs the checks by itself, as its Run checks button does.',
+        description: 'After a turn that changed files, the Git tab runs the checks by itself, as its Run checks button does.',
         type: 'boolean',
         default: false,
       },
@@ -1248,7 +1661,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
       {
         key: 'hideWhitespace',
         label: 'Hide whitespace changes',
-        description: 'Changes leave out lines whose only change is whitespace, as git diff -w does.',
+        description: 'Diffs in the Git tab leave out lines whose only change is whitespace, as git diff -w does.',
         type: 'boolean',
         default: false,
       },
@@ -1265,148 +1678,66 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
           const found = checksFor(host, chat.id, states)
           if (found.stale) await found.stale()
           const { checks, running } = found
-          const changed = states.some((s) => s.uncommitted.length || s.committed.length)
-          const top: ExtensionView[] = [
-            ...sendButton(comments.length),
-            ...(changed
-              ? [
-                  {
-                    type: 'button',
-                    label: 'Pop out',
-                    variant: 'ghost',
-                    action: { name: 'popout' },
-                    popup: REVIEW,
-                    hint: 'Open the changes in a large view, to read the diffs and comment on them',
-                  } satisfies ExtensionView,
-                ]
-              : []),
-            checksButton(running),
-            {
-              type: 'button',
-              label: 'Refresh',
-              variant: 'ghost',
-              action: { name: 'refresh' },
-              hint: 'Look at git and the pull requests again',
-            },
-          ]
+          const changed = states.some((s) => totalsOf(s).files > 0)
+          // Send (primary, the next thing to do once there are comments) sits at the tab's foot, after the cards the
+          // comments are on. Run checks is about the whole tab, so it's on the title line beside Refresh.
+          const foot: ExtensionView[] = sendButton(comments.length)
+          // One card a checkout, each its own section with a loose gap between, so the space's and each subagent's read
+          // apart. A card opens the pop-out, where the files, diffs, checks and Read ticks are. The space's own folders
+          // first, then their branches as stacks, newest on top, then the subagents' copies.
+          const card = (s: RepoState) => checkoutSection(s, { comments, checks: checks.get(s.target.path) })
+          const mine = states.filter((s) => !s.target.stands)
+          const theirs = states.filter((s) => s.target.stands)
+          const branches = mine.length ? await branchesFor(host, chat.id, states) : []
+          const copies: ExtensionView[] = theirs.length && mine.length ? [{ type: 'heading', text: 'Subagents’ copies' }] : []
           return {
             type: 'stack',
-            gap: 'normal',
+            gap: 'loose',
+            // Run checks (Stop checks while they run) and Refresh are about the whole tab: on its title line.
+            header: [...(changed || running ? [checksButton(running)] : []), refreshButton],
             children: [
-              { type: 'row', justify: 'end', children: top },
-              // One line a file; a diff opens in the pop-out.
-              ...states.map((s) => repoView(s, undefined, undefined, { comments, popup: true, checks: checks.get(s.target.path) })),
+              ...mine.map(card),
+              ...branches,
+              ...copies,
+              ...theirs.map(card),
+              ...(foot.length ? [{ type: 'row' as const, justify: 'end' as const, children: foot }] : []),
             ],
           }
         },
         async onAction(action, chat, context) {
+          if (action.name === 'stack') return stackAction(action, chat, context.host)
           await panelAction(action, chat, context, PANEL)
         },
       },
       {
         id: REVIEW,
-        title: 'Changes',
+        title: 'Git',
         icon: 'diff',
         placement: 'popup',
         shown: (chat, { host }) => chat.keepsContext && targetsOf(host, chat.id).length > 0,
-        async render(chat, { host }) {
-          let { states, pick, picked, diff, whitespace } = await panelState(host, chat, REVIEW)
-          const key = keyOf(chat.id, REVIEW)
-          // The pop-out always shows a file when there is one: the first worth reading, else the first of any. Not when a
-          // link opened a file with no changes, which shows instead.
-          if (!pick && !linked.has(chat.id)) {
-            const files = states.flatMap((s) =>
-              (['uncommitted', 'committed'] as const).flatMap((group) =>
-                s[group].map((f) => ({ state: s, change: f, pick: { path: s.target.path, group, file: f.path } })),
-              ),
-            )
-            const first = files.find((f) => !f.change.generated) ?? files[0]
-            if (first) {
-              pick = first.pick
-              picked = first.state
-              selected.set(key, pick)
-              diff = folded(key, picked, pick) ? undefined : await readDiff(host, picked, pick, whitespace)
-              if (typeof diff === 'string') shownDiffs.set(key, { selected: pick, text: diff })
-            }
-          }
-          const link = linked.get(chat.id)
-          const linkedHere = link && pick && link.path === pick.path && link.file === pick.file
-          const unchanged = link && !linkedHere && states.some((s) => s.target.path === link.path) ? link : undefined
-          const comments = commentsFor(host, chat.id, states)
-          const found = checksFor(host, chat.id, states)
-          if (found.stale) await found.stale()
-          const { checks, running } = found
-          const side: ExtensionView = {
-            type: 'stack',
-            gap: 'normal',
-            children: [
-              {
-                type: 'row',
-                children: [
-                  ...sendButton(comments.length),
-                  checksButton(running),
-                  { type: 'button', label: 'Refresh', variant: 'ghost', action: { name: 'refresh' }, hint: 'Look at git and the pull requests again' },
-                ],
-              },
-              {
-                type: 'switch',
-                setting: 'hideWhitespace',
-                hint: 'Leave out lines whose only change is spaces, tabs or line breaks (git diff -w). Kept for this space.',
-              },
-              ...states.map((s) => repoView(s, unchanged ? undefined : pick, undefined, { comments, checks: checks.get(s.target.path) })),
-            ],
-          }
-          if (unchanged) {
-            const state = states.find((s) => s.target.path === unchanged.path)!
-            return { type: 'split', side, main: unchangedFileView(unchanged, state.target.label ?? basename(state.target.folder)) }
-          }
-          const change = pick && picked ? picked[pick.group].find((f) => f.path === pick.file) : undefined
-          const fileChecks = pick ? checks.get(pick.path) : undefined
-          const fileProblems =
-            pick && fileChecks?.results && !fileChecks.progress
-              ? fileChecks.results.problems.map((problem, index) => ({ problem, index })).filter((p) => p.problem.file === pick!.file)
-              : []
-          const annotations = fileChecks?.results && !fileChecks.progress && !fileChecks.stale ? annotationsOf(fileProblems) : undefined
-          const main: ExtensionView =
-            pick && picked && change
-              ? {
-                  type: 'stack',
-                  gap: 'tight',
-                  children: [
-                    fileHeader(pick, picked, change, fileChecks?.stale ? 0 : fileProblems.length),
-                    folded(key, picked, pick)
-                      ? {
-                          type: 'empty',
-                          title: `Folded: ${change.generated}`,
-                          text: `${countsOf(change)} lines. Lock and generated files are rarely worth reading line by line.`,
-                          action: { type: 'button', label: 'Show diff', action: { name: 'unfold', value: { ...pick } } },
-                        }
-                      : typeof diff === 'object'
-                        ? { type: 'text', text: diff.error, tone: 'error', small: true }
-                        : diff?.trim()
-                          ? diffView(pick, diff, comments, true, !!onDisk(pick), annotations, linkedHere && link.line ? { key: link.key, line: link.line } : undefined)
-                          : change.whitespace
-                            ? { type: 'empty', text: 'Only whitespace changed in this file, and whitespace changes are hidden.' }
-                            : { type: 'empty', text: 'No diff' },
-                    ...(fileChecks?.stale ? fileProblemsView(fileProblems, pick.path) : []),
-                  ],
-                }
-              : states[0]
-                ? noChanges(states[0])
-                : { type: 'empty', text: 'No changes' }
-          return { type: 'split', side, main }
-        },
+        render: (chat, { host }) => reviewPanel(host, chat),
         async onAction(action, chat, context) {
           await panelAction(action, chat, context, REVIEW)
         },
       },
+      {
+        id: STACKS,
+        title: 'Branches',
+        icon: 'diff',
+        placement: 'popup',
+        shown: (chat, { host }) => chat.keepsContext && targetsOf(host, chat.id).length > 0,
+        render: (chat, { host }) => stackPanel(host, chat),
+        async onAction(action, chat, { host }) {
+          await stackAction(action, chat, host)
+        },
+      },
     ],
     fileOpener: {
-      label: 'Open in Changes',
+      label: 'Open in Git',
       panel: REVIEW,
       shown: (chat, { host }) => chat.keepsContext && targetsOf(host, chat.id).length > 0,
-      // A file in one of the chat's repos opens there: its diff if it changed, else the file as it is. Anything else, a
-      // folder included, goes to the editor.
+      // A file in one of the chat's repos opens there: its checkout's review on Files at its diff if it changed, else
+      // the file as it is. Anything else, a folder included, goes to the editor.
       async open(file, chat, { host }) {
         const targets = targetsOf(host, chat.id)
         const at = repoFileOf(file.path, targets.map((t) => t.path))
@@ -1414,9 +1745,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         if (!at || !target || !isRepo(target.path) || statSync(file.path).isDirectory()) return false
         const state = await repoState(host.run, target, prFor(host.run, target.path), { whitespace: hidesWhitespace(host, chat.id), rare })
         const group = (['uncommitted', 'committed'] as const).find((g) => state[g].some((f) => f.path === at.file))
-        const key = keyOf(chat.id, REVIEW)
-        if (group) selected.set(key, { path: at.path, group, file: at.file })
-        else selected.delete(key)
+        reviewOn(chat.id, at.path, group && { group, file: at.file })
         linked.set(chat.id, { ...at, ...(file.line && { line: file.line }), key: `link-${++links}` })
         return true
       },
@@ -1471,13 +1800,13 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     onChatRemoved(chat) {
       for (const panel of [PANEL, REVIEW]) {
         const key = keyOf(chat.id, panel)
-        unfolded.delete(key)
-        selected.delete(key)
         shownStates.delete(key)
         shownDiffs.delete(key)
         reuse.delete(key)
       }
       linked.delete(chat.id)
+      stackOpen.delete(chat.id)
+      checkoutOpen.delete(chat.id)
       before.delete(chat.id)
       writing.delete(chat.id)
       gitting.delete(chat.id)

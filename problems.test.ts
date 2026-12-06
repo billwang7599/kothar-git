@@ -116,14 +116,17 @@ it('Run checks runs the repo’s tsc in its root, sandboxed to the space, and dr
   await act('checks')
   await checked()
   expect(spawned).toEqual([[join(dir, 'node_modules/.bin/tsc'), ['--noEmit', '--pretty', 'false', '-p', '.'], { cwd: dir, env: { NO_COLOR: '1', FORCE_COLOR: '0' }, chat: 's1' }]])
-  const view = await draw()
+  let view = await draw()
   expect(texts(view)).toContain('2 errors from tsc')
   expect(rows(view).find((r) => r.label === 'a.ts')?.badges).toContainEqual(expect.objectContaining({ text: '1 error', tone: 'error' }))
-  const section = views(view).find((v) => v.type === 'section') as Extract<ExtensionView, { type: 'section' }>
-  expect(section.badges).toContainEqual(expect.objectContaining({ text: '2 errors' }))
+  // The checkout's row in the side list, and its review's head, say how many the checks found.
+  expect(rows(view).find((r) => r.action?.name === 'checkout')!.badges).toContainEqual(expect.objectContaining({ text: '2 errors' }))
+  expect(views(view.main)).toContainEqual(expect.objectContaining({ type: 'badge', text: '2 errors' }))
+  await act('stack-tab', 'files')
+  view = await draw()
   expect(diffOf(view)).toMatchObject({
     annotations: [{ line: 2, column: 7, severity: 'error', source: 'tsc', rule: 'TS2322', id: '0' }],
-    annotationButton: { action: 'problem-comment' },
+    annotationButton: { action: 'problem-comment@uncommitted:a.ts' },
     jump: 'jump',
   })
 })
@@ -155,6 +158,7 @@ it('makes one problem, a file’s or all of them review comments on their lines,
   await act('problems-comment', { path: dir })
   expect(JSON.parse(storage.read(COMMENTS_FILE)!)).toHaveLength(1)
   expect(buttons(await draw())).toContain('Send 1 comment')
+  await act('stack-tab', 'files')
   expect(diffOf(await draw())!.comments).toEqual([expect.objectContaining({ start: expect.any(Number), end: expect.any(Number) })])
 })
 
@@ -165,21 +169,25 @@ it('once files change, keeps the results as “from before the latest change” 
   await checked()
   writeFileSync(join(dir, 'a.ts'), 'const a = 1\nconst b: number = "2"\nconst c = 4\n')
   await act('refresh')
-  const view = await draw()
-  expect(texts(view)).toContain('From before the latest change, so lines may have moved')
-  expect(buttons(view)).toContain('Run again')
-  expect(buttons(view)).not.toContain('Add the problem as a comment')
+  await draw()
+  await act('stack-tab', 'files')
+  let view = await draw()
   expect(diffOf(view)!.annotations).toBeUndefined()
   expect(texts(view)).toContain('Problems in this file · from before the latest change')
   expect(rows(view).find((r) => r.label === 'Line 2')?.description).toContain('is not assignable')
+  await act('stack-tab', 'overview')
+  view = await draw()
+  expect(texts(view)).toContain('From before the latest change, so lines may have moved')
+  expect(buttons(view)).toContain('Run again')
+  expect(buttons(view)).not.toContain('Add the problem as a comment')
 })
 
 it('says when there’s nothing to run, with the way to add a custom command', async () => {
   const dir = repo(false)
-  const { drawTab, act, spawned, checked } = setup(dir)
+  const { draw, act, spawned, checked } = setup(dir)
   await act('checks')
   await checked()
-  const view = await drawTab()
+  const view = await draw()
   expect(spawned).toEqual([])
   expect(texts(view)).toContain('Nothing to run')
   expect(views(view)).toContainEqual({ type: 'link', text: 'Add a custom command in Settings', url: 'kothar:settings/extension:git#setting-extension-git-checkCommands' })
@@ -187,12 +195,17 @@ it('says when there’s nothing to run, with the way to add a custom command', a
 
 it('runs custom commands with sh and names a clean run’s tools', async () => {
   const dir = repo(false)
-  const { act, spawned, drawTab, checked } = setup(dir, { checkCommands: 'make lint' })
+  const { act, spawned, draw, drawTab, checked } = setup(dir, { checkCommands: 'make lint' })
   await act('checks')
   await checked()
   expect(spawned[0]![0]).toBe('sh')
   expect(spawned[0]![1]).toEqual(['-c', 'exec 2>&1\nmake lint'])
-  expect(texts(await drawTab())).toContain('2 errors from make lint')
+  expect(texts(await draw())).toContain('2 errors from make lint')
+  // The tab's checkout header counts the problems, which show in the pop-out; its title line has a quiet Run checks.
+  const tab = await drawTab()
+  expect(tab.type === 'stack' && tab.header).toContainEqual(expect.objectContaining({ type: 'button', label: 'Run checks', variant: 'ghost' }))
+  const section = views(tab).find((v) => v.type === 'section')
+  expect(section?.type === 'section' && section.badges).toContainEqual(expect.objectContaining({ text: '2 errors', tone: 'error' }))
 })
 
 it('Undo after deleting a comment puts it back where it was', async () => {
