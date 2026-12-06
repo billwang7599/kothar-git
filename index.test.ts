@@ -339,7 +339,7 @@ describe('during a turn', () => {
     const extension = createGitExtension({ now: () => Date.now() })
     const refreshed: (string | undefined)[] = []
     const chat = { id: 's1', keepsContext: true } as ChatDetail
-    const host = { refresh: (id?: string) => refreshed.push(id), chat: () => chat }
+    const host = { refresh: (id?: string) => refreshed.push(id), chat: () => chat, space: () => undefined }
     const context = { host } as unknown as ExtensionContext
     const tool = (toolId: string, kind: 'shell' | 'edit' | 'read') => {
       extension.onEvent!(chat, { type: 'tool.started', toolId, name: 'T', kind, summary: '', input: {} }, context)
@@ -356,6 +356,47 @@ describe('during a turn', () => {
     expect(refreshed).toEqual(['s1', 's1'])
     vi.advanceTimersByTime(LIVE_REFRESH_MS * 2)
     expect(refreshed).toEqual(['s1', 's1'])
+  })
+
+  it("draws a space's tabs once for all its subagents' work, not once for each", () => {
+    vi.useFakeTimers()
+    cleanups.push(() => void vi.useRealTimers())
+    const extension = createGitExtension({ now: () => Date.now() })
+    const refreshed: (string | undefined)[] = []
+    const subs = Array.from({ length: 8 }, (_, i) => ({ id: `sub${i}`, parentId: 'lead', keepsContext: true }) as ChatDetail)
+    const host = { refresh: (id?: string) => refreshed.push(id), chat: () => true, space: () => undefined }
+    const context = { host } as unknown as ExtensionContext
+    const edit = (chat: ChatDetail, toolId: string) => {
+      extension.onEvent!(chat, { type: 'tool.started', toolId, name: 'T', kind: 'edit', summary: '', input: {} }, context)
+      extension.onEvent!(chat, { type: 'tool.completed', toolId, output: '', isError: false }, context)
+    }
+    edit(subs[0]!, 'a')
+    expect(refreshed).toEqual(['sub0', 'lead'])
+    // The other seven edit, and the first ends its turn, within LIVE_REFRESH_MS: one redraw, of each chat once.
+    subs.slice(1).forEach((sub, i) => edit(sub, `b${i}`))
+    void extension.onTurnCompleted!({ chat: subs[0]! } as never, { host, values: {} } as unknown as ExtensionContext)
+    expect(refreshed).toHaveLength(2)
+    vi.advanceTimersByTime(LIVE_REFRESH_MS)
+    expect(refreshed.slice(2).sort()).toEqual(['lead', ...subs.map((s) => s.id)].sort())
+  })
+})
+
+describe('reading git once', () => {
+  it('the tab and its pop-out draw from one read of the repo', async () => {
+    const dir = repo()
+    const t = await start()
+    const id = t.create('Repo', [dir])
+    writeFileSync(join(dir, 'a.txt'), 'one\nTWO\n')
+    const reads = () => t.gitCalls.filter((args) => args[2] === 'ls-files').length
+    await t.panel(id)
+    expect(reads()).toBe(1)
+    await t.panel(id, undefined, REVIEW)
+    const review = await t.panel(id, { action: { name: 'stack-tab', value: 'files' } }, REVIEW)
+    expect(reads()).toBe(1)
+    expect(textOf(review).find((text) => text.startsWith('diff --git'))).toContain('+TWO')
+    // Refresh reads it again.
+    await t.panel(id, { action: { name: 'refresh' } })
+    expect(reads()).toBe(2)
   })
 })
 
