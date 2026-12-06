@@ -1256,7 +1256,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     panels: [
       {
         id: PANEL,
-        title: 'Changes',
+        title: 'Git',
         icon: 'diff',
         shown: (chat, { host }) => chat.keepsContext && targetsOf(host, chat.id).length > 0,
         async render(chat, { host }) {

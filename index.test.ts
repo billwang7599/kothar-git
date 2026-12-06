@@ -148,11 +148,11 @@ function textOf(view: ExtensionView): string[] {
   }
 }
 
-describe('the Changes tab', () => {
+describe('the Git tab', () => {
   it('shows only for spaces with a git folder', async () => {
     const t = await start()
     expect(t.tabs(t.create('Plain', [tempDir()]))).toEqual([])
-    expect(t.tabs(t.create('Repo', [repo()]))).toEqual(['Changes'])
+    expect(t.tabs(t.create('Repo', [repo()]))).toEqual(['Git'])
     t.handle({ type: 'extension.setEnabled', extensionId: 'git', enabled: false })
     expect(t.tabs(t.create('Off', [repo()]))).toEqual([])
   })
@@ -255,7 +255,7 @@ describe('the Changes tab', () => {
   })
 })
 
-describe('the Changes tab, polished', () => {
+describe('the Git tab, polished', () => {
   it('opens a diff in the pop-out without reading the repo again for the tab, and closes a file that left its group', async () => {
     const dir = repo()
     const t = await start()
