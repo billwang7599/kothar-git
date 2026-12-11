@@ -25,8 +25,6 @@ import {
   PR_TTL_MS,
   repoState,
   REVIEW,
-  subagentTitle,
-  TITLE_MAX,
   statusLine,
   targetsOf,
   whereText,
@@ -559,41 +557,21 @@ describe("subagents' own checkouts", () => {
     expect(viewsIn(review).some((v) => v.type === 'button' || v.type === 'link' || v.type === 'list')).toBe(false)
   })
 
-  it('titles a subagent’s card by its given name, with no hint, and a cut name with the whole name as its hint', () => {
+  it('titles a subagent’s card by the short name Kothar gives, with the whole name as its hint only when cut', () => {
     const path = repo()
-    const cardFor = (name: string) => {
-      const detail = { id: 's1', name: 'App', folders: [{ path: '/repo', git: true }], checkouts: [], workerCheckouts: [{ folder: '/repo', path, branch: 'b', from: 'main', worker: 'w1', name, state: 'review' }] } as SpaceDetail
+    const cardFor = (name: string, about?: string) => {
+      const copy = { folder: '/repo', path, branch: 'b', from: 'main', worker: 'w1', name, ...(about && { about }), state: 'review' }
+      const detail = { id: 's1', name: 'App', folders: [{ path: '/repo', git: true }], checkouts: [], workerCheckouts: [copy] } as SpaceDetail
       const [target] = targetsOf({ space: () => detail } as unknown as ExtensionHost, 's1').filter((t) => t.path === path)
       return checkoutSection({ target: target!, branch: 'b', committed: [{ path: 'x.ts', added: 1, removed: 0 }], uncommitted: [] })
     }
-    const named = cardFor('Name: COREDEAD. Goal: the first step of the deslop effort, removing dead code from the core.')
+    const named = cardFor('COREDEAD')
     expect(named.title).toBe('COREDEAD')
     expect(named.hint).toBeUndefined()
     const long = 'Look through the settings pages and find every place where a label wraps badly'
-    const cut = cardFor(long)
+    const cut = cardFor('Look through the settings pages and find every…', long)
     expect(cut.title).toBe('Look through the settings pages and find every…')
     expect(cut.hint).toBe(long)
-    expect(cardFor('Fix the cart').hint).toBeUndefined()
-  })
-
-  it('names a subagent by the name its task gave it, else by its name cut at a word', () => {
-    const title = (name: string) => subagentTitle(name).title
-    expect(title('Name: COREDEAD. Goal: the first step of the deslop effort')).toBe('COREDEAD')
-    expect(title('Name: WORKTREENAME. Goal: three small fixes')).toBe('WORKTREENAME')
-    expect(title('bill wang. You are MEMSPLIT2. Never merge anything.')).toBe('MEMSPLIT2')
-    expect(title('HOVER2: follow-up to QUIETHOVER (chat 7d81276e; read…')).toBe('HOVER2')
-    // A word in capitals inside a sentence isn't a name, and neither is a "Name:" with no name before its stop.
-    expect(title('Fix the CSS: buttons')).toBe('Fix the CSS: buttons')
-    expect(title('Name: the cart fix, please')).toBe('Name: the cart fix, please')
-    expect(title('Fix the cart')).toBe('Fix the cart')
-    expect(title('ok bill wang  here is\nthe plan for importing')).toBe('ok bill wang here is the plan for importing')
-    expect(subagentTitle('Fix the cart').truncated).toBe(false)
-    // Long: cut after a whole word, never mid-word, with no stray punctuation before the ellipsis.
-    const long = subagentTitle('Design exploration for the website directions, with four options and a write-up')
-    expect(long).toEqual({ title: 'Design exploration for the website directions…', truncated: true })
-    expect(long.title.length).toBeLessThanOrEqual(TITLE_MAX + 1)
-    // One word too long for a line is cut rather than dropped.
-    expect(subagentTitle('x'.repeat(80)).title).toBe(`${'x'.repeat(TITLE_MAX)}…`)
   })
 
   it('never says No changes beside an open pull request or commits ahead of the base', () => {

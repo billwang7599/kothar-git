@@ -54,7 +54,7 @@ function setup(dir: string, start: string) {
     folders: [],
     checkouts: [],
     workerCheckouts: [
-      { folder: '/repo', path: dir, branch: 'kothar-worker/app/w1-fix', from: 'kothar/app', countFrom: start, worker: 'w1', name: 'FIX: make it work', state: 'review' },
+      { folder: '/repo', path: dir, branch: 'kothar-worker/app/w1-fix', from: 'kothar/app', countFrom: start, worker: 'w1', name: 'FIX', state: 'review' },
     ],
   }
   const chat = { id: 's1', keepsContext: true } as unknown as ChatDetail

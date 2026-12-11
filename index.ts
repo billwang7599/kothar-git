@@ -179,16 +179,15 @@ export function targetsOf(host: ExtensionHost, chatId: string): Target[] {
   const all = space.workerCheckouts ?? []
   const workers = all
     .filter((c) => isRepo(c.path))
-    .map(({ worker, name, state, ...checkout }) => {
-      // A subagent's name is often its whole task: the title says who in a word or two, the hint the rest only when cut.
+    .map(({ worker, name, about, state, ...checkout }) => {
+      // Kothar gives the subagent's short name (its own, else its task cut at a word); the hint has the rest when cut.
       const where = all.filter((c) => c.worker === worker).length > 1 ? ` in ${basename(checkout.folder)}` : ''
-      const { title, truncated } = subagentTitle(name)
       return {
         folder: checkout.folder,
         path: checkout.path,
         checkout,
-        label: `${title}${where}`,
-        ...(truncated && { about: name }),
+        label: `${name}${where}`,
+        ...(about && { about }),
         stands: state,
         worker,
       }
@@ -200,30 +199,6 @@ export function targetsOf(host: ExtensionHost, chatId: string): Target[] {
     .filter((f) => f.git && (!existsSync(f.path) || isRepo(f.path)) && !checkouts.some((c) => c.folder === f.path))
     .map((f) => ({ folder: f.path, path: f.path }))
   return [...checkouts, ...waiting, ...workers.map(({ worker: _, ...target }) => target)]
-}
-
-// The name a subagent's task gave it ("Name: COREDEAD. Goal: …", "bill wang. You are MEMSPLIT2. Never…" or
-// "MEMSPLIT2: Bill wants…" → COREDEAD, MEMSPLIT2), if it gave one.
-const givenName = (name: string) =>
-  name.match(/^\s*Name:\s*([\p{L}\p{N}_-]+)\s*[.:]/u)?.[1] ??
-  name.match(/\bYou are ([\p{L}\p{N}_-]+)/u)?.[1] ??
-  name.match(/^\s*(\p{Lu}[\p{Lu}\p{N}_-]{2,}):\s/u)?.[1]
-
-// A title longer than this is cut at the last word that fits, with an ellipsis.
-export const TITLE_MAX = 48
-
-// A subagent's worktree card title: the name its task gave it ("COREDEAD"), else its chat's name, cut at a word
-// boundary when it's long. truncated: only then does the title's hint carry the whole name.
-export function subagentTitle(name: string): { title: string; truncated: boolean } {
-  const given = givenName(name)
-  if (given) return { title: given, truncated: false }
-  const whole = name.replace(/\s+/g, ' ').trim()
-  if (whole.length <= TITLE_MAX) return { title: whole, truncated: false }
-  // Up to the last space that fits; one long word with no space to cut at is cut itself rather than dropped.
-  const room = whole.slice(0, TITLE_MAX + 1)
-  const space = room.lastIndexOf(' ')
-  const cut = (space > 0 ? room.slice(0, space) : whole.slice(0, TITLE_MAX)).replace(/[\s.,;:·–—-]+$/, '')
-  return { title: `${cut}…`, truncated: true }
 }
 
 async function defaultBranch(run: Run, cwd: string) {
