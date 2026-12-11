@@ -92,7 +92,7 @@ it("opens a subagent's card on the pull-request-style review, with only its own 
   const { dir, start } = subagentCopy()
   const { draw, act } = setup(dir, start)
   const card = views(await draw(PANEL)).find((v): v is Extract<ExtensionView, { type: 'section' }> => v.type === 'section')!
-  expect(card).toMatchObject({ title: 'FIX’s changes', popup: REVIEW, action: { name: 'popout', value: { path: dir } } })
+  expect(card).toMatchObject({ title: 'FIX', popup: REVIEW, action: { name: 'popout', value: { path: dir } } })
   await act(card.action, PANEL)
 
   const overview = await draw(REVIEW)
@@ -104,7 +104,7 @@ it("opens a subagent's card on the pull-request-style review, with only its own 
     ['new.txt', true],
     ['own.txt', false],
   ])
-  expect(texts(overview)).toEqual(expect.arrayContaining(['FIX’s changes', 'Adds the file the fix needs.', 'Merge, Squash, Keep or Discard it under its report in the chat.']))
+  expect(texts(overview)).toEqual(expect.arrayContaining(['FIX', 'Adds the file the fix needs.', 'Merge, Squash, Keep or Discard it under its report in the chat.']))
   expect(texts(overview).some((t) => t.startsWith('3 files changed'))).toBe(true)
   expect(texts(overview).join('\n')).not.toMatch(/x1\.txt/)
 

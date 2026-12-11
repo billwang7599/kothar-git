@@ -101,7 +101,7 @@ export type PrStatus = {
 
 // One git folder of a space: its checkout in the work folder, or the folder itself before the first message.
 // label: the card's title, when the folder's name isn't enough (a worker's own checkout). about: a subagent's whole
-// name, only when its title is shorter, for the title's hint.
+// name, only when its title was cut short, for the title's hint.
 // stands: a subagent's, where its work is: still going, waiting for the user's review, or kept for later.
 // checkout.countFrom: a subagent's copy, where its own work starts (WorkerCheckoutDetail).
 type Target = { folder: string; path: string; checkout?: Checkout & { countFrom?: string }; label?: string; about?: string; stands?: 'working' | 'review' | 'kept' }
@@ -121,6 +121,9 @@ export type RepoState = {
   forkPoint?: string
   // The commit checked out, when there is one.
   head?: string
+  // How many commits HEAD has that base hasn't, counted from base itself (not a subagent's own start), so a worktree
+  // whose own work since its start is nothing still says it's ahead.
+  aheadOfBase?: number
   remote?: boolean
   committed: FileChange[]
   uncommitted: FileChange[]
@@ -177,15 +180,15 @@ export function targetsOf(host: ExtensionHost, chatId: string): Target[] {
   const workers = all
     .filter((c) => isRepo(c.path))
     .map(({ worker, name, state, ...checkout }) => {
-      // A subagent's name is often its whole task: the title says who in a word or two, the hint the rest.
+      // A subagent's name is often its whole task: the title says who in a word or two, the hint the rest only when cut.
       const where = all.filter((c) => c.worker === worker).length > 1 ? ` in ${basename(checkout.folder)}` : ''
-      const title = subagentTitle(name)
+      const { title, truncated } = subagentTitle(name)
       return {
         folder: checkout.folder,
         path: checkout.path,
         checkout,
         label: `${title}${where}`,
-        ...(title !== name.replace(/\s+/g, ' ').trim() && { about: name }),
+        ...(truncated && { about: name }),
         stands: state,
         worker,
       }
@@ -199,16 +202,28 @@ export function targetsOf(host: ExtensionHost, chatId: string): Target[] {
   return [...checkouts, ...waiting, ...workers.map(({ worker: _, ...target }) => target)]
 }
 
-// The name a subagent's task gave it ("bill wang. You are MEMSPLIT2. Never…" or "MEMSPLIT2: Bill wants…" →
-// MEMSPLIT2), if it gave one.
-const givenName = (name: string) => name.match(/\bYou are ([\p{L}\p{N}_-]+)/u)?.[1] ?? name.match(/^\s*(\p{Lu}[\p{Lu}\p{N}_-]{2,}):\s/u)?.[1]
+// The name a subagent's task gave it ("Name: COREDEAD. Goal: …", "bill wang. You are MEMSPLIT2. Never…" or
+// "MEMSPLIT2: Bill wants…" → COREDEAD, MEMSPLIT2), if it gave one.
+const givenName = (name: string) =>
+  name.match(/^\s*Name:\s*([\p{L}\p{N}_-]+)\s*[.:]/u)?.[1] ??
+  name.match(/\bYou are ([\p{L}\p{N}_-]+)/u)?.[1] ??
+  name.match(/^\s*(\p{Lu}[\p{Lu}\p{N}_-]{2,}):\s/u)?.[1]
 
-// A subagent's card title in the tab: "MEMSPLIT2’s changes" when its task gave it a name, else its whole name (the
-// core keeps those to a line or so). Never cut: a long one wraps onto a second line. When it's shorter than the whole
-// name, the title's hint has the whole one.
-export function subagentTitle(name: string) {
+// A title longer than this is cut at the last word that fits, with an ellipsis.
+export const TITLE_MAX = 48
+
+// A subagent's worktree card title: the name its task gave it ("COREDEAD"), else its chat's name, cut at a word
+// boundary when it's long. truncated: only then does the title's hint carry the whole name.
+export function subagentTitle(name: string): { title: string; truncated: boolean } {
   const given = givenName(name)
-  return given ? `${given}’s changes` : name.replace(/\s+/g, ' ').trim()
+  if (given) return { title: given, truncated: false }
+  const whole = name.replace(/\s+/g, ' ').trim()
+  if (whole.length <= TITLE_MAX) return { title: whole, truncated: false }
+  // Up to the last space that fits; one long word with no space to cut at is cut itself rather than dropped.
+  const room = whole.slice(0, TITLE_MAX + 1)
+  const space = room.lastIndexOf(' ')
+  const cut = (space > 0 ? room.slice(0, space) : whole.slice(0, TITLE_MAX)).replace(/[\s.,;:·–—-]+$/, '')
+  return { title: `${cut}…`, truncated: true }
 }
 
 async function defaultBranch(run: Run, cwd: string) {
@@ -318,7 +333,7 @@ export async function repoState(
     const base = from && from !== state.branch ? from : defaultBase
     const forkPoint = hasHead && base && base !== state.branch ? await forkPointOf(run, path, base, target.checkout?.countFrom) : undefined
     const hide = options.whitespace === true
-    const [committed, tracked, staged, unstaged, untracked, prStatus, committedW, trackedW] = await Promise.all([
+    const [committed, tracked, staged, unstaged, untracked, prStatus, committedW, trackedW, aheadOfBase] = await Promise.all([
       base && forkPoint ? git(run, path, [...NUMSTAT, forkPoint, 'HEAD']) : undefined,
       hasHead ? git(run, path, [...NUMSTAT, 'HEAD']) : '',
       hasHead ? git(run, path, ['diff', '--cached', '--name-only', '-z', '--find-renames', 'HEAD']) : '',
@@ -327,10 +342,13 @@ export async function repoState(
       pr && state.branch && state.branch !== 'HEAD' ? pr(state.branch) : undefined,
       hide && base && forkPoint ? git(run, path, [...NUMSTAT, '-w', forkPoint, 'HEAD']) : undefined,
       hide && hasHead ? git(run, path, [...NUMSTAT, '-w', 'HEAD']) : undefined,
+      base && forkPoint ? tryGit(run, path, ['rev-list', '--count', `${base}..HEAD`]) : undefined,
     ])
     if (base && committed !== undefined) {
       state.base = base
       state.forkPoint = forkPoint
+      const ahead = Number(aheadOfBase)
+      if (aheadOfBase && Number.isFinite(ahead) && ahead > 0) state.aheadOfBase = ahead
       state.committed = parseNumstat(committed)
       if (committedW !== undefined) state.committed = withoutWhitespace(state.committed, parseNumstat(committedW))
     }
@@ -450,10 +468,22 @@ const readOf = (state: RepoState) => {
   return { read: files.filter((f) => f.viewed).length, of: files.length }
 }
 
+// The base's short name, for "3 commits ahead of main".
+const baseName = (base: string) => base.replace(/^(refs\/)?(remotes\/)?origin\//, '')
+
+// What a checkout with no changed files says first: how far its branch is ahead of what it's counted against, nothing
+// when its pull request (on the line below) says the rest, else "No changes". Never "No changes" beside an open pull
+// request or a branch with commits of its own.
+function nothingChangedWords(state: RepoState): string[] {
+  if (state.aheadOfBase && state.base) return [`${plural(state.aheadOfBase, 'commit')} ahead of ${baseName(state.base)}`]
+  if (shownPr(state.pr)) return []
+  return ['No changes']
+}
+
 // A checkout's one status line: how much changed, where it stands when that matters, and how much the user has read.
 export function statusLine(state: RepoState): string {
   const { files, added, removed } = totalsOf(state)
-  if (!files) return ['No changes', ...standingOf(state)].join(' · ')
+  if (!files) return [...nothingChangedWords(state), ...standingOf(state)].join(' · ')
   const { read, of } = readOf(state)
   return [`${plural(files, 'file')} changed`, `+${added} −${removed}`, ...standingOf(state), ...(read ? [`${read} of ${of} read`] : [])].join(' · ')
 }
@@ -503,13 +533,13 @@ export function checkoutHead(state: RepoState, options: { comments?: number; pro
   const { title } = titleOf(state.target)
   const marks = marksOf(options.comments ?? 0, options.problems, options.checking, state.target.stands)
   const { files, added, removed } = totalsOf(state)
-  const size = files ? [`${plural(files, 'file')} changed`, `+${added} −${removed}`] : ['No changes']
+  const size = files ? [`${plural(files, 'file')} changed`, `+${added} −${removed}`] : nothingChangedWords(state)
   const line = [...size, ...(options.commits ? [plural(options.commits, 'commit')] : []), ...standingOf(state)].join(' · ')
   const where = whereText(state)
   const pr = shownPr(state.pr)
   return [
     { type: 'heading', text: title },
-    { type: 'row', children: [...marks.map((m): ExtensionView => ({ type: 'badge', text: m.text, tone: m.tone ?? 'muted' })), { type: 'text', text: line, tone: 'muted', small: true }] },
+    { type: 'row', children: [...marks.map((m): ExtensionView => ({ type: 'badge', text: m.text, tone: m.tone ?? 'muted' })), ...(line ? [{ type: 'text' as const, text: line, tone: 'muted' as const, small: true }] : [])] },
     ...(where ? [{ type: 'text' as const, text: where, tone: 'faint' as const, small: true }] : []),
     ...(pr ? [{ type: 'link' as const, text: prText(pr), url: pr.url }] : []),
   ]
@@ -532,6 +562,7 @@ export function checkoutSection(state: RepoState, options: { comments?: ReviewCo
   const problems = checks.progress ? [] : (checks.results?.problems ?? [])
   const badges = marksOf(comments.length, problems, !!checks.progress, target.stands)
   const pr = shownPr(state.pr)
+  const status = statusLine(state)
   return {
     type: 'section',
     title,
@@ -540,7 +571,7 @@ export function checkoutSection(state: RepoState, options: { comments?: ReviewCo
     action: { name: 'popout', value: { path: target.path } },
     popup: REVIEW,
     children: [
-      { type: 'text', text: statusLine(state), tone: 'muted', small: true },
+      ...(status ? [{ type: 'text' as const, text: status, tone: 'muted' as const, small: true }] : []),
       ...(pr ? [{ type: 'text' as const, text: prText(pr), tone: 'muted' as const, small: true }] : []),
     ],
   }
@@ -1208,7 +1239,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
       // Subagents' copies whose branch was merged outside Kothar (on GitHub, say): done, clean, and merged.
       for (const copy of await cleanupSubagentCopies(host.run, space, idle).catch(() => [])) {
         const kept = copy.branchKept ? `; its branch ${copy.branch} stays, since git wouldn’t delete it` : ''
-        if (host.chat(space.id)) host.note(space.id, `Removed a subagent’s copy of ${copy.branch}: ${copy.reason}${kept}`, { panel: PANEL })
+        if (host.chat(space.id)) host.note(space.id, `Removed a subagent’s worktree of ${copy.branch}: ${copy.reason}${kept}`, { panel: PANEL })
         forgetPath(copy.path)
         forgetRare(copy.path)
         host.refresh(space.id)
@@ -1636,8 +1667,8 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
           'Deletes a space’s checkout and its local branch once merged; never one with uncommitted changes. After a ' +
           'turn, a checkout goes once its branch’s pull request is merged, or the branch is merged into the default ' +
           'branch and deleted on the remote. Never your own checkout or one in use by a running chat. The next message ' +
-          'makes a fresh checkout. Other copies an agent made in the space’s work folder go too, once their branch ' +
-          'is merged and deleted on the remote, and so does a finished subagent’s own copy once its pull request is merged.',
+          'makes a fresh checkout. Other worktrees an agent made in the space’s work folder go too, once their branch ' +
+          'is merged and deleted on the remote, and so does a finished subagent’s own worktree once its pull request is merged.',
         type: 'boolean',
         default: true,
       },
@@ -1684,24 +1715,23 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
           // Send (primary, the next thing to do once there are comments) sits at the tab's foot, after the cards the
           // comments are on. Run checks is about the whole tab, so it's on the title line beside Refresh.
           const foot: ExtensionView[] = sendButton(comments.length)
-          // One card a checkout, each its own section with a loose gap between, so the space's and each subagent's read
-          // apart. A card opens the pop-out, where the files, diffs, checks and Read ticks are. The space's own folders
-          // first, then their branches as stacks, newest on top, then the subagents' copies.
+          // Three named groups, set apart by space alone (no lines): the space's own folders, their branches as
+          // stacks, newest on top, then the subagents' worktrees. Each card is a soft card of its own that opens the
+          // pop-out, where the files, diffs, checks and Read ticks are.
           const card = (s: RepoState) => checkoutSection(s, { comments, checks: checks.get(s.target.path) })
           const mine = states.filter((s) => !s.target.stands)
           const theirs = states.filter((s) => s.target.stands)
           const branches = mine.length ? await branchesFor(host, chat.id, states) : []
-          const copies: ExtensionView[] = theirs.length && mine.length ? [{ type: 'heading', text: 'Subagents’ copies' }] : []
+          const group = (name: string, cards: RepoState[]): ExtensionView[] => (cards.length ? [{ type: 'stack', group: name, children: cards.map(card) }] : [])
           return {
             type: 'stack',
             gap: 'loose',
             // Run checks (Stop checks while they run) and Refresh are about the whole tab: on its title line.
             header: [...(changed || running ? [checksButton(running)] : []), refreshButton],
             children: [
-              ...mine.map(card),
+              ...group(mine.length > 1 ? 'Folders' : 'Folder', mine),
               ...branches,
-              ...copies,
-              ...theirs.map(card),
+              ...group('Subagent worktrees', theirs),
               ...(foot.length ? [{ type: 'row' as const, justify: 'end' as const, children: foot }] : []),
             ],
           }

@@ -59,7 +59,7 @@ export function groupStatus(group: BranchGroup, baseName = 'main'): string {
   if (group.kind === 'others') return plural(branches.length, 'branch')
   if (group.kind === 'single') {
     const b = branches[0]!
-    return [`${plural(b.adds, 'commit')} on ${baseName}`, ...(notPushed ? ['not pushed'] : [])].join(' · ')
+    return [`${plural(b.adds, 'commit')} ahead of ${baseName}`, ...(notPushed ? ['not pushed'] : [])].join(' · ')
   }
   return [plural(branches.length, 'branch'), ...(notPushed ? [`${notPushed} not pushed`] : [])].join(' · ')
 }
@@ -83,7 +83,7 @@ export function groupHint(group: BranchGroup, opens?: string): string {
 }
 
 export type CardOptions = {
-  // The default branch's short name, for "2 commits on main".
+  // The default branch's short name, for "2 commits ahead of main".
   baseName?: string
   // A pull request's title for a branch, when gh found one.
   title?: (b: Branch) => string
@@ -111,15 +111,14 @@ export function groupCard(group: BranchGroup, options: CardOptions = {}): Extrac
   }
 }
 
-// The tab's Branches part for one repo: a heading, then its cards. Nothing at all when there's only main (or only the
-// branch the card above already shows): the checkout's card says what there is, and an empty heading is clutter.
+// The tab's Branches part for one repo: one named group of its cards. Nothing at all when there's only main (or only
+// the branch the card above already shows): the checkout's card says what there is, and an empty group is clutter.
 // repo: the repo's name, given when the space has more than one.
 export function branchesView(stacks: RepoStacks, options: CardOptions & { repo?: string; hidden?: Set<string> } = {}): ExtensionView[] {
   const groups = groupsOf(stacks, options.hidden)
   if (!groups.length) return []
-  const heading: ExtensionView = { type: 'heading', text: options.repo ? `Branches in ${options.repo}` : 'Branches' }
   const cardOptions = { ...options, ...(stacks.baseName && { baseName: stacks.baseName }) }
-  return [heading, ...groups.map((g) => groupCard(g, cardOptions))]
+  return [{ type: 'stack', group: options.repo ? `Branches in ${options.repo}` : 'Branches', children: groups.map((g) => groupCard(g, cardOptions)) }]
 }
 
 // The pop-out a card opens: the group's branches on the left, top first, and the chosen branch on the right.
@@ -192,7 +191,7 @@ export function branchSide(group: BranchGroup, chosen: string | undefined, opene
 // Where a branch stands, in one plain line: how much it adds and on what, and against origin.
 export function standsText(b: Branch, stacks: Pick<RepoStacks, 'baseName'>): string {
   const on = b.parent ?? stacks.baseName ?? 'main'
-  const words: string[] = [b.merged ? `Already in ${stacks.baseName ?? 'main'}` : `${plural(b.adds, 'commit')} on ${on}`]
+  const words: string[] = [b.merged ? `Already in ${stacks.baseName ?? 'main'}` : `${plural(b.adds, 'commit')} ahead of ${on}`]
   if (!b.local) words.push('not on this Mac yet')
   else if (!b.pushed) words.push('not pushed')
   else {

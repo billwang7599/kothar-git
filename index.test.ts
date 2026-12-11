@@ -26,6 +26,7 @@ import {
   repoState,
   REVIEW,
   subagentTitle,
+  TITLE_MAX,
   statusLine,
   targetsOf,
   whereText,
@@ -127,6 +128,7 @@ async function start(work: (cwd: string) => void = () => {}, gh: Gh = noGh, cloc
 function textOf(view: ExtensionView): string[] {
   switch (view.type) {
     case 'stack':
+      return [...(view.group ? [view.group] : []), ...view.children.flatMap(textOf)]
     case 'row':
       return view.children.flatMap(textOf)
     case 'card':
@@ -175,7 +177,7 @@ describe('the Git tab', () => {
     const id = t.create('Repo', [dir])
     const view = await t.panel(id)
     // A card: its name and one status line, no file rows; the card opens its files in the pop-out.
-    expect(textOf(view)).toEqual([basename(dir), '1 file changed · +0 −1'])
+    expect(textOf(view)).toEqual(['Folder', basename(dir), '1 file changed · +0 −1'])
     // Run checks, quiet, then Refresh as an icon, sit on the tab's title line (the stack's header), not at its foot.
     expect((view as Extract<ExtensionView, { type: 'stack' }>).header).toEqual([
       expect.objectContaining({ label: 'Run checks', variant: 'ghost', action: { name: 'checks' } }),
@@ -207,7 +209,7 @@ describe('the Git tab', () => {
     const view = await t.panel(id)
     // The tab is a card a checkout: its name and one plain status line, the whole card opening it in the pop-out.
     // New files have no line counts yet, so new.txt adds to the files, not the lines. No file rows: they're in the pop-out.
-    expect(textOf(view)).toEqual([basename(dir), '3 files changed · +2 −1'])
+    expect(textOf(view)).toEqual(['Folder', basename(dir), '3 files changed · +2 −1'])
     expect(checkoutsIn(view)).toEqual([])
     const [section] = sectionsIn(view)
     expect(section!.hint).toBeUndefined()
@@ -289,7 +291,7 @@ describe('the Git tab', () => {
     const t = await start()
     const id = t.create('Repo', [repo()])
     const view = await t.panel(id)
-    expect(textOf(view)).toEqual([expect.any(String), 'No changes'])
+    expect(textOf(view)).toEqual(['Folder', expect.any(String), 'No changes'])
     // A clean checkout is a card like any other; the pop-out says nothing has changed.
     const clean = sectionsIn(view)[0]!
     expect(reviewIn(clean)).toMatchObject({ popup: REVIEW, action: { name: 'popout' } })
@@ -557,26 +559,59 @@ describe("subagents' own checkouts", () => {
     expect(viewsIn(review).some((v) => v.type === 'button' || v.type === 'link' || v.type === 'list')).toBe(false)
   })
 
-  it('gives a card whose title shortens a subagent’s name that whole name as its hint, and no other', () => {
+  it('titles a subagent’s card by its given name, with no hint, and a cut name with the whole name as its hint', () => {
     const path = repo()
-    const name = 'HOVER2: follow-up to QUIETHOVER (chat 7d81276e; read…'
-    const detail = { id: 's1', name: 'App', folders: [{ path: '/repo', git: true }], checkouts: [], workerCheckouts: [{ folder: '/repo', path, branch: 'b', from: 'main', worker: 'w1', name, state: 'review' }] } as SpaceDetail
-    const [target] = targetsOf({ space: () => detail } as unknown as ExtensionHost, 's1').filter((t) => t.path === path)
-    const card = checkoutSection({ target: target!, branch: 'b', committed: [{ path: 'x.ts', added: 1, removed: 0 }], uncommitted: [] })
-    expect(card).toMatchObject({ title: 'HOVER2’s changes', hint: name })
+    const cardFor = (name: string) => {
+      const detail = { id: 's1', name: 'App', folders: [{ path: '/repo', git: true }], checkouts: [], workerCheckouts: [{ folder: '/repo', path, branch: 'b', from: 'main', worker: 'w1', name, state: 'review' }] } as SpaceDetail
+      const [target] = targetsOf({ space: () => detail } as unknown as ExtensionHost, 's1').filter((t) => t.path === path)
+      return checkoutSection({ target: target!, branch: 'b', committed: [{ path: 'x.ts', added: 1, removed: 0 }], uncommitted: [] })
+    }
+    const named = cardFor('Name: COREDEAD. Goal: the first step of the deslop effort, removing dead code from the core.')
+    expect(named.title).toBe('COREDEAD')
+    expect(named.hint).toBeUndefined()
+    const long = 'Look through the settings pages and find every place where a label wraps badly'
+    const cut = cardFor(long)
+    expect(cut.title).toBe('Look through the settings pages and find every…')
+    expect(cut.hint).toBe(long)
+    expect(cardFor('Fix the cart').hint).toBeUndefined()
   })
 
-  it('names a subagent by the name its task gave it, else by its whole name, never cut short', () => {
-    expect(subagentTitle('bill wang. You are MEMSPLIT2. Never merge anything.')).toBe('MEMSPLIT2’s changes')
-    expect(subagentTitle('HOVER2: follow-up to QUIETHOVER (chat 7d81276e; read…')).toBe('HOVER2’s changes')
-    // A word in capitals inside a sentence isn't a name.
-    expect(subagentTitle('Fix the CSS: buttons')).toBe('Fix the CSS: buttons')
-    expect(subagentTitle('Fix the cart')).toBe('Fix the cart')
-    expect(subagentTitle('Design exploration for the website directions')).toBe('Design exploration for the website directions')
-    expect(subagentTitle('ok bill wang  here is\nthe plan for importing')).toBe('ok bill wang here is the plan for importing')
-    for (const name of ['Design exploration for the website directions', 'ok bill wang here is the plan for importing']) {
-      expect(subagentTitle(name)).not.toContain('…')
-    }
+  it('names a subagent by the name its task gave it, else by its name cut at a word', () => {
+    const title = (name: string) => subagentTitle(name).title
+    expect(title('Name: COREDEAD. Goal: the first step of the deslop effort')).toBe('COREDEAD')
+    expect(title('Name: WORKTREENAME. Goal: three small fixes')).toBe('WORKTREENAME')
+    expect(title('bill wang. You are MEMSPLIT2. Never merge anything.')).toBe('MEMSPLIT2')
+    expect(title('HOVER2: follow-up to QUIETHOVER (chat 7d81276e; read…')).toBe('HOVER2')
+    // A word in capitals inside a sentence isn't a name, and neither is a "Name:" with no name before its stop.
+    expect(title('Fix the CSS: buttons')).toBe('Fix the CSS: buttons')
+    expect(title('Name: the cart fix, please')).toBe('Name: the cart fix, please')
+    expect(title('Fix the cart')).toBe('Fix the cart')
+    expect(title('ok bill wang  here is\nthe plan for importing')).toBe('ok bill wang here is the plan for importing')
+    expect(subagentTitle('Fix the cart').truncated).toBe(false)
+    // Long: cut after a whole word, never mid-word, with no stray punctuation before the ellipsis.
+    const long = subagentTitle('Design exploration for the website directions, with four options and a write-up')
+    expect(long).toEqual({ title: 'Design exploration for the website directions…', truncated: true })
+    expect(long.title.length).toBeLessThanOrEqual(TITLE_MAX + 1)
+    // One word too long for a line is cut rather than dropped.
+    expect(subagentTitle('x'.repeat(80)).title).toBe(`${'x'.repeat(TITLE_MAX)}…`)
+  })
+
+  it('never says No changes beside an open pull request or commits ahead of the base', () => {
+    const target = { folder: '/r', path: '/r' }
+    const none = { committed: [], uncommitted: [] }
+    const pr = { number: 977, title: 'T', state: 'OPEN', url: 'https://github.com/o/r/pull/977' }
+    // Commits ahead, though none counted as its own since its start: how many, and its pull request below.
+    const ahead = checkoutSection({ target, branch: 'b', base: 'origin/main', aheadOfBase: 3, ...none, pr })
+    expect(textOf(ahead)).toEqual(['r', '3 commits ahead of main', 'Pull request #977 · open'])
+    expect(statusLine({ target, branch: 'b', base: 'main', aheadOfBase: 1, ...none })).toBe('1 commit ahead of main')
+    // Nothing ahead but a pull request: only the pull request's line.
+    expect(textOf(checkoutSection({ target, branch: 'b', ...none, pr }))).toEqual(['r', 'Pull request #977 · open'])
+    // Nothing at all: No changes, as before.
+    expect(textOf(checkoutSection({ target, branch: 'b', ...none }))).toEqual(['r', 'No changes'])
+    // The pop-out's head says the same.
+    const head = viewsIn(stackOf(checkoutHead({ target, branch: 'b', base: 'main', aheadOfBase: 3, ...none, pr })))
+    expect(head.some((v) => v.type === 'text' && v.text === '3 commits ahead of main')).toBe(true)
+    expect(head.some((v) => v.type === 'text' && v.text.includes('No changes'))).toBe(false)
   })
 
   it('shows an open or just-merged pull request, and no line for a closed one', () => {
@@ -837,11 +872,12 @@ describe('branches as stacks in the tab', () => {
     const id = t.create('Repo', [dir])
     const view = await t.panel(id)
     expect(textOf(view)).toEqual([
+      'Folder',
       basename(dir),
       'No changes',
       'Branches',
       'Single change 1',
-      '1 commit on main',
+      '1 commit ahead of main',
       'Stack step 4: change part 4',
       '4 branches',
       'Only on this Mac',
@@ -878,7 +914,7 @@ describe('the stack pop-out', () => {
     expect(five.open).toBe(true)
     expect(rows(five.side).find((r) => r.selected)).toMatchObject({ label: 'Stack step 5: change part 5', description: 'ux/stack-5' })
     expect(textOf(five.main)).toEqual(
-      expect.arrayContaining(['Stack step 5: change part 5', 'Ready', '1 file · +1 −0 · 1 commit', 'ux/stack-5', '1 commit on ux/stack-4 · pushed, same as origin · checked out here', 'Files changed', '0 of 1 read', 'stack/part-5.txt']),
+      expect.arrayContaining(['Stack step 5: change part 5', 'Ready', '1 file · +1 −0 · 1 commit', 'ux/stack-5', '1 commit ahead of ux/stack-4 · pushed, same as origin · checked out here', 'Files changed', '0 of 1 read', 'stack/part-5.txt']),
     )
     expect(viewsIn(five.main)).toContainEqual(expect.objectContaining({ type: 'segmented', value: 'overview', options: [expect.objectContaining({ label: 'Overview' }), expect.objectContaining({ label: 'Files 1' }), expect.objectContaining({ label: 'Commits 1' })] }))
     // Whole stack again, then the folded middle opens.
