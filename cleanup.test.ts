@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { until as waitUntil } from '@kothar/core/test-wait'
 import type { Checkout, ExtensionHost } from '@kothar/extension-api'
 import { createFakeAdapter, type FakeStep } from '@kothar/core/fake'
 import { startCore } from '@kothar/core/main'
@@ -155,10 +156,7 @@ function tempDir() {
   return dir
 }
 
-async function until(check: () => boolean) {
-  for (let i = 0; i < 1000 && !check(); i++) await new Promise((r) => setTimeout(r, 5))
-  if (!check()) throw new Error('timed out')
-}
+const until = (check: () => boolean) => waitUntil(check, { tries: 1000 })
 
 const sh = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' })
@@ -250,6 +248,7 @@ describe('after a turn, with real git', () => {
 
   it('leaves everything when the setting is off', async () => {
     const t = await merged(false)
+    // real-time: absence check: nothing is removed with the setting off
     await new Promise((r) => setTimeout(r, 300))
     expect(existsSync(t.path)).toBe(true)
     expect(existsSync(t.stray)).toBe(true)

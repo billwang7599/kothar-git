@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { until as waitUntil } from '@kothar/core/test-wait'
 import type { ChatDetail, ExtensionContext, ExtensionHost, ExtensionView, SpaceDetail } from '@kothar/extension-api'
 import { createFakeAdapter, type FakeStep } from '@kothar/core/fake'
 import { startCore } from '@kothar/core/main'
@@ -42,10 +43,7 @@ function tempDir() {
   return dir
 }
 
-async function until(check: () => boolean) {
-  for (let i = 0; i < 600 && !check(); i++) await new Promise((r) => setTimeout(r, 5))
-  if (!check()) throw new Error('timed out')
-}
+const until = (check: () => boolean) => waitUntil(check, { tries: 600 })
 
 const sh = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' })
@@ -254,6 +252,7 @@ describe('the Git tab', () => {
     const t = await start()
     const id = t.create('Repo', [repo()])
     await t.send(id)
+    // real-time: absence check: no note after a turn that changed nothing
     await new Promise((r) => setTimeout(r, 100))
     expect(t.chat(id).entries.some((e) => e.type === 'extension.note')).toBe(false)
   })
