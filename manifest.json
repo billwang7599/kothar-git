@@ -1,0 +1,9 @@
+{
+  "id": "git",
+  "name": "Git",
+  "version": "1.0.0",
+  "author": "Kothar",
+  "description": "A Git tab for spaces with git folders: each checkout's branch, changes and pull request, reviewed like a pull request, and the repo's branches as stacks.",
+  "api": 1,
+  "uses": ["events","files","memory","panels","readChats","run","sendMessages","settings"]
+}

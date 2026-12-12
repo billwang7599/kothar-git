@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "es2024",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true,
+    "noUncheckedIndexedAccess": true,
+    "types": ["node"],
+    "paths": {
+      "@kothar/extension-api": ["./kothar/packages/extension-api/index.ts"],
+      "@kothar/core/*": ["./kothar/packages/core/src/*.ts", "./kothar/packages/core/src/adapters/*.ts"],
+      "@kothar/extensions/*": ["./kothar/extensions/*"]
+    }
+  },
+  "include": ["src"]
+}

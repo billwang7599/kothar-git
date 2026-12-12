@@ -1,0 +1,26 @@
+# Push a tag matching manifest.json's version (v1.2.0 for "1.2.0") and this typechecks, tests, builds and checks
+# main.mjs, then publishes manifest.json and main.mjs as the release's assets: the Marketplace's release format.
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run kothar
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm run check
+      - run: npm test
+      - run: gh release create "$GITHUB_REF_NAME" manifest.json main.mjs --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
