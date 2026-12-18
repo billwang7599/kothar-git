@@ -2,17 +2,21 @@
 
 The Git extension for [Kothar](https://github.com/billwang7599/kothar), a desktop app for running coding agents.
 
-- **A Git tab** in every space with git folders: one row a checkout, with its branch, how far it is from its upstream, how much changed, and its pull request when `gh` is signed in.
+See each git folder's branch, changes and pull request, and review changes like a pull request.
+
+- **A Git tab** in every space with git folders: one card a checkout, with its branch shown under its status ("On main"), how far it is from its upstream, how much changed, and its pull request when `gh` is signed in.
 - **A review like a pull request's:** a pop-out with each changed file's diff, where you comment on lines and send every comment to the agent at once.
 - **Branches as stacks,** each opening in a pop-out where you can try a branch or delete one.
 - **Checks and problems** from the project's own tools (tsc, eslint, ruff, clippy and others), shown beside the diff.
 - **Cleanup:** merged checkouts and their branches are removed after a turn, unless you turn that off.
 
-Kothar ships with this extension and turns it on for new installs, so there's nothing to install. It's a community
-extension: it uses only Kothar's public [extension API](https://github.com/billwang7599/kothar/blob/main/packages/extension-api/index.ts), the
-same one anyone's extension uses, and lives here so it can be worked on on its own.
+It's a community extension: Kothar doesn't ship it or turn it on for you. Install it from Kothar's Marketplace (⌘⇧X),
+then turn it on. It uses only Kothar's public [extension API](https://github.com/billwang7599/kothar/blob/main/packages/extension-api/index.ts),
+the same one anyone's extension uses.
 
-`manifest.json` lists everything it does through that API (`uses`). Kothar shows that list in Settings.
+`manifest.json` lists everything it does through that API (`uses`). Kothar shows that list before you install it and in
+Settings. One of them, `chatFiles`, shows as "Keeps files with each chat": Git uses it only to keep its review state
+with each space.
 
 ## Working on it
 
@@ -29,18 +33,14 @@ npm run check       # checks main.mjs and manifest.json with Kothar's own checks
 
 The tests start Kothar's core with this extension, as Kothar runs it. They never call a real model or engine.
 
-To try a change in Kothar, build it, copy `manifest.json` and `main.mjs` into a Kothar checkout's `extensions/git/`,
-and restart `npm run dev` there. Kothar's own check (`npm run check:bundled` in Kothar) then reports that the files
-aren't the pinned release, so the copy can't be committed by mistake.
+To try a change in Kothar, build it, then in Kothar's Marketplace click **⋯** in the header, **Install from folder…**,
+and pick this folder.
 
 ## Releases
 
 Bump `version` in `manifest.json`, then push a tag of the same version (`v1.2.0` for `1.2.0`). The release workflow
 typechecks, tests, builds and checks, then publishes `manifest.json` and `main.mjs` as the release's assets, the
-Marketplace's release format.
-
-Kothar's app carries a pinned release of this extension. A new release reaches users when Kothar's pin moves to it, in
-a Kothar update they choose to install. Kothar never checks GitHub for it in the background.
+Marketplace's release format. Users get new releases from the Marketplace; Kothar never installs one on its own.
 
 ## License
 
