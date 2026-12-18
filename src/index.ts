@@ -523,11 +523,18 @@ export function checkoutHead(state: RepoState, options: { comments?: number; pro
 // What to do with a subagent's finished work, for its review's Overview.
 export const decideOf = (target: Pick<Target, 'stands'>) => (target.stands && target.stands !== 'working' ? DECIDE[target.stands] : undefined)
 
-// The tab's card for a checkout: its name and marks, one status line and its pull request. The tab is a summary: the
-// whole card is one button that opens the checkout's files and diffs in the pop-out, where they're read, ticked off and
-// commented on. Each is a section of its own, so a space with several checkouts reads as separate blocks. What the
-// card has no paragraph on hover: its name, marks and status line are on it, and the rest (the folder, the branch, what
-// each mark means) is in the pop-out it opens. Its title's hint is only a subagent's whole name, when the title is shorter.
+// The branch a checkout is on, for its card: "On main". Nothing when no branch is checked out, since the status line
+// already says "no branch".
+export function branchLine(state: Pick<RepoState, 'branch' | 'detached'>): string | undefined {
+  if (state.detached || !state.branch || state.branch === 'HEAD') return undefined
+  return `On ${state.branch}`
+}
+
+// The tab's card for a checkout: its name and marks, one status line, its branch and its pull request. The tab is a
+// summary: the whole card is one button that opens the checkout's files and diffs in the pop-out, where they're read,
+// ticked off and commented on. Each is a section of its own, so a space with several checkouts reads as separate blocks.
+// What the card has no paragraph on hover: its name, marks, status line and branch are on it, and the rest (the folder,
+// what changes count against, what each mark means) is in the pop-out it opens. Its title's hint is only a subagent's whole name, when the title is shorter.
 export function checkoutSection(state: RepoState, options: { comments?: ReviewComment[]; checks?: RepoChecks } = {}): Extract<ExtensionView, { type: 'section' }> {
   const { target } = state
   const { title, hint } = titleOf(target)
@@ -538,6 +545,7 @@ export function checkoutSection(state: RepoState, options: { comments?: ReviewCo
   const badges = marksOf(comments.length, problems, !!checks.progress, target.stands)
   const pr = shownPr(state.pr)
   const status = statusLine(state)
+  const branch = branchLine(state)
   return {
     type: 'section',
     title,
@@ -547,6 +555,7 @@ export function checkoutSection(state: RepoState, options: { comments?: ReviewCo
     popup: REVIEW,
     children: [
       ...(status ? [{ type: 'text' as const, text: status, tone: 'muted' as const, small: true }] : []),
+      ...(branch ? [{ type: 'text' as const, text: branch, tone: 'faint' as const, small: true }] : []),
       ...(pr ? [{ type: 'text' as const, text: prText(pr), tone: 'muted' as const, small: true }] : []),
     ],
   }
