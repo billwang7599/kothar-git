@@ -16,8 +16,9 @@ export type BranchGroup = { key: string; kind: GroupKind; branches: Branch[]; ne
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : /(s|sh|ch|x)$/.test(one) ? 'es' : 's'}`
 
-// Not pushed: only on this Mac, or with commits its copy on origin hasn't got.
-export const unpushed = (b: Branch) => b.local && (!b.pushed || !!b.ahead)
+// Not pushed: only on this Mac, or with commits its copy on origin hasn't got. Never in a repo without origin, where
+// nothing could be pushed.
+export const unpushed = (b: Branch) => b.local && !b.noRemote && (!b.pushed || !!b.ahead)
 
 // The repo's branches as the tab's groups. hidden: folders whose branch already has a card of its own (a subagent's
 // copy), so a lone branch checked out there isn't listed twice.
@@ -193,8 +194,9 @@ export function standsText(b: Branch, stacks: Pick<RepoStacks, 'baseName'>): str
   const on = b.parent ?? stacks.baseName ?? 'main'
   const words: string[] = [b.merged ? `Already in ${stacks.baseName ?? 'main'}` : `${plural(b.adds, 'commit')} ahead of ${on}`]
   if (!b.local) words.push('not on this Mac yet')
-  else if (!b.pushed) words.push('not pushed')
-  else {
+  // Without origin there's nowhere to push to, so nothing to say about it.
+  else if (!b.pushed && !b.noRemote) words.push('not pushed')
+  else if (b.pushed) {
     if (b.ahead) words.push(`${plural(b.ahead, 'commit')} not pushed`)
     if (b.behind) words.push(`${plural(b.behind, 'commit')} on origin not here yet`)
     if (!b.ahead && !b.behind) words.push('pushed, same as origin')
