@@ -27,6 +27,8 @@ export type Branch = {
   behind?: number
   // Its upstream was deleted on origin (often: merged there).
   gone?: boolean
+  // The repo has no origin, so there's nowhere to push it: nothing says it isn't pushed.
+  noRemote?: boolean
   // The folder it's checked out in, when a worktree (or the repo itself) has it.
   worktree?: string
   // Checked out in the folder the stacks were read from.
@@ -51,7 +53,7 @@ export type RepoStacks = {
   stacks: Stack[]
   // Branches that stand alone on the default branch, newest first.
   singles: Branch[]
-  // Single branches only on this Mac: never pushed, with no other branch on them.
+  // Single branches only on this Mac: never pushed, with no other branch on them. None in a repo without origin.
   localOnly: Branch[]
   // Branches whose tip is already in the default branch.
   merged: Branch[]
@@ -125,6 +127,8 @@ export function buildStacks(reads: StackReads): RepoStacks {
     const name = r.ref.match(/^refs\/remotes\/origin\/(.+)$/)?.[1]
     if (name && name !== 'HEAD' && !r.symref) origin.set(name, r)
   }
+  // A repo with nothing from origin (none set up, or never fetched) has nowhere to push to.
+  const hasOrigin = !!originHead || origin.size > 0
   for (const r of refs) {
     const name = r.ref.match(/^refs\/heads\/(.+)$/)?.[1]
     if (!name || name === baseName) continue
@@ -141,6 +145,7 @@ export function buildStacks(reads: StackReads): RepoStacks {
       // Without an upstream set, a branch whose origin copy differs is still ahead or behind; say so plainly.
       ...(!r.upstream && remote && remote.sha !== r.sha && { ahead: 1 }),
       ...(gone && { gone }),
+      ...(!hasOrigin && { noRemote: true }),
       adds: 0,
       merged: false,
     })
@@ -202,7 +207,7 @@ export function buildStacks(reads: StackReads): RepoStacks {
     visit(root)
     order.reverse()
     if (order.length > 1) stacks.push({ key: root.name, branches: order, newest: newestIn(root) })
-    else if (!root.pushed && !root.here && !root.worktree) localOnly.push(root)
+    else if (hasOrigin && !root.pushed && !root.here && !root.worktree) localOnly.push(root)
     else singles.push(root)
   }
   const newestFirst = (a: Branch, b: Branch) => b.date - a.date || a.name.localeCompare(b.name)

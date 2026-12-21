@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { ExtensionHost } from '@kothar/extension-api'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { makeStackRepo } from './fixtures/stack-repo.ts'
+import { branchStatus } from './branch-review.ts'
+import { groupStatus, standsText, unpushed } from './stack-view.ts'
 import { buildStacks, cachedStacks, parseFirstParents, parseRefs, parseWorktrees, readStacks, type StackCache } from './stacks.ts'
 
 const cleanups: (() => void)[] = []
@@ -100,6 +102,24 @@ describe('building stacks', () => {
     const built = buildStacks({ refs, worktrees: new Map(), firstParents: parseFirstParents('a m') })
     expect(built.stacks[0]!.branches.map((b) => b.name)).toEqual(['y', 'x'])
     expect(built.byName.get('y')!.parent).toBe('x')
+  })
+
+  it('says nothing about pushing in a repo without origin, where nothing could be pushed', () => {
+    const refs = [ref('refs/heads/main', 'm', 1), ref('refs/heads/x', 'x', 2), ref('refs/heads/y', 'y', 3)]
+    const built = buildStacks({ refs, worktrees: new Map(), firstParents: parseFirstParents('x m\ny x') })
+    const [y, x] = built.stacks[0]!.branches
+    expect(built.localOnly).toEqual([])
+    expect([y!.noRemote, unpushed(y!), unpushed(x!)]).toEqual([true, false, false])
+    expect(branchStatus(y!, {}).text).toBe('Ready')
+    expect(groupStatus({ kind: 'stack', ...built.stacks[0]! })).toBe('2 branches')
+    expect(standsText(y!, built)).toBe('1 commit ahead of x')
+    // A lone branch stands with the others, not on an "Only on this Mac" card that says it was never pushed.
+    const lone = buildStacks({ refs: [ref('refs/heads/main', 'm', 1), ref('refs/heads/l', 'l', 2)], worktrees: new Map(), firstParents: parseFirstParents('l m') })
+    expect([lone.singles.map((b) => b.name), lone.localOnly]).toEqual([['l'], []])
+    // With origin, a branch it hasn't got still says so.
+    const pushedRefs = [...refs, ref('refs/remotes/origin/main', 'm', 1)]
+    const withOrigin = buildStacks({ refs: pushedRefs, worktrees: new Map(), firstParents: parseFirstParents('x m\ny x') })
+    expect(branchStatus(withOrigin.byName.get('y')!, {}).text).toBe('Not pushed')
   })
 
   it('reads ahead, behind and gone from the upstream', () => {
