@@ -13,6 +13,7 @@ import { makeStackRepo } from './fixtures/stack-repo.ts'
 import { STACKS } from './stack-view.ts'
 import { checkoutFiles, checkoutOverview, type CheckoutReview } from './checkout-review.ts'
 import {
+  branchLine,
   checkoutHead,
   checkoutSection,
   checksOf,
@@ -173,7 +174,7 @@ describe('the Git tab', () => {
     const id = t.create('Repo', [dir])
     const view = await t.panel(id)
     // A card: its name and one status line, no file rows; the card opens its files in the pop-out.
-    expect(textOf(view)).toEqual(['Folder', basename(dir), '1 file changed · +0 −1'])
+    expect(textOf(view)).toEqual(['Folder', basename(dir), '1 file changed · +0 −1', 'On main'])
     // Run checks, quiet, then Refresh as an icon, sit on the tab's title line (the stack's header), not at its foot.
     expect((view as Extract<ExtensionView, { type: 'stack' }>).header).toEqual([
       expect.objectContaining({ label: 'Run checks', variant: 'ghost', action: { name: 'checks' } }),
@@ -205,7 +206,7 @@ describe('the Git tab', () => {
     const view = await t.panel(id)
     // The tab is a card a checkout: its name and one plain status line, the whole card opening it in the pop-out.
     // New files have no line counts yet, so new.txt adds to the files, not the lines. No file rows: they're in the pop-out.
-    expect(textOf(view)).toEqual(['Folder', basename(dir), '3 files changed · +2 −1'])
+    expect(textOf(view)).toEqual(['Folder', basename(dir), '3 files changed · +2 −1', `On ${branch}`])
     expect(checkoutsIn(view)).toEqual([])
     const [section] = sectionsIn(view)
     expect(section!.hint).toBeUndefined()
@@ -288,7 +289,7 @@ describe('the Git tab', () => {
     const t = await start()
     const id = t.create('Repo', [repo()])
     const view = await t.panel(id)
-    expect(textOf(view)).toEqual(['Folder', expect.any(String), 'No changes'])
+    expect(textOf(view)).toEqual(['Folder', expect.any(String), 'No changes', 'On main'])
     // A clean checkout is a card like any other; the pop-out says nothing has changed.
     const clean = sectionsIn(view)[0]!
     expect(reviewIn(clean)).toMatchObject({ popup: REVIEW, action: { name: 'popout' } })
@@ -579,16 +580,34 @@ describe("subagents' own checkouts", () => {
     const pr = { number: 977, title: 'T', state: 'OPEN', url: 'https://github.com/o/r/pull/977' }
     // Commits ahead, though none counted as its own since its start: how many, and its pull request below.
     const ahead = checkoutSection({ target, branch: 'b', base: 'origin/main', aheadOfBase: 3, ...none, pr })
-    expect(textOf(ahead)).toEqual(['r', '3 commits ahead of main', 'Pull request #977 · open'])
+    expect(textOf(ahead)).toEqual(['r', '3 commits ahead of main', 'On b', 'Pull request #977 · open'])
     expect(statusLine({ target, branch: 'b', base: 'main', aheadOfBase: 1, ...none })).toBe('1 commit ahead of main')
     // Nothing ahead but a pull request: only the pull request's line.
-    expect(textOf(checkoutSection({ target, branch: 'b', ...none, pr }))).toEqual(['r', 'Pull request #977 · open'])
+    expect(textOf(checkoutSection({ target, branch: 'b', ...none, pr }))).toEqual(['r', 'On b', 'Pull request #977 · open'])
     // Nothing at all: No changes, as before.
-    expect(textOf(checkoutSection({ target, branch: 'b', ...none }))).toEqual(['r', 'No changes'])
+    expect(textOf(checkoutSection({ target, branch: 'b', ...none }))).toEqual(['r', 'No changes', 'On b'])
     // The pop-out's head says the same.
     const head = viewsIn(stackOf(checkoutHead({ target, branch: 'b', base: 'main', aheadOfBase: 3, ...none, pr })))
     expect(head.some((v) => v.type === 'text' && v.text === '3 commits ahead of main')).toBe(true)
     expect(head.some((v) => v.type === 'text' && v.text.includes('No changes'))).toBe(false)
+  })
+
+  it("shows each checkout's branch on its card, under the status line", () => {
+    const target = { folder: '/r', path: '/r' }
+    const none = { committed: [], uncommitted: [] }
+    // A clean checkout still says which branch it's on.
+    const clean = checkoutSection({ target, branch: 'main', ...none })
+    expect(textOf(clean)).toEqual(['r', 'No changes', 'On main'])
+    expect(clean.children[1]).toEqual({ type: 'text', text: 'On main', tone: 'faint', small: true })
+    expect(textOf(checkoutSection({ target, branch: 'feat/x', committed: [{ path: 'x.ts', added: 2, removed: 1 }], uncommitted: [] }))).toEqual([
+      'r',
+      '1 file changed · +2 −1',
+      'On feat/x',
+    ])
+    // No branch checked out: the status line already says so, and there's no "On HEAD".
+    expect(textOf(checkoutSection({ target, branch: 'HEAD', detached: 'abc1234', ...none }))).toEqual(['r', 'No changes · no branch'])
+    expect(branchLine({ branch: 'HEAD', detached: 'abc1234' })).toBeUndefined()
+    expect(branchLine({})).toBeUndefined()
   })
 
   it('shows an open or just-merged pull request, and no line for a closed one', () => {
@@ -852,6 +871,7 @@ describe('branches as stacks in the tab', () => {
       'Folder',
       basename(dir),
       'No changes',
+      'On main',
       'Branches',
       'Single change 1',
       '1 commit ahead of main',
@@ -1138,7 +1158,7 @@ describe('one list of files', () => {
     }
     const section = checkoutSection(state)
     expect(checkoutsIn(section)).toEqual([])
-    expect(textOf(section)).toEqual(['r', '7 files changed · +7 −0'])
+    expect(textOf(section)).toEqual(['r', '7 files changed · +7 −0', 'On main'])
     expect(section).toMatchObject({ action: { name: 'popout', value: { path: '/r' } }, popup: REVIEW })
     expect(section.hint).toBeUndefined()
   })
