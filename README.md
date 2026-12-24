@@ -41,7 +41,7 @@ and comments: to commit, push, merge or clean up, ask the agent in the chat.
   on the remote as of the last fetch, yours or an agent's), so it never fetches or calls GitHub itself.
 
 It's a community extension: Kothar doesn't ship it or turn it on for you. Install it from Kothar's Marketplace (⌘⇧X),
-then turn it on. It uses only Kothar's public [extension API](https://github.com/billwang7599/kothar/blob/main/packages/extension-api/index.ts),
+then turn it on. It needs Kothar 0.6.0 or later. It uses only Kothar's public [extension API](https://github.com/billwang7599/kothar/blob/main/packages/extension-api/index.ts),
 the same one anyone's extension uses.
 
 `manifest.json` lists everything it does through that API (`uses`). Kothar shows that list before you install it and in
