@@ -6,8 +6,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { ExtensionHost } from '@kothar/extension-api'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { makeStackRepo } from './fixtures/stack-repo.ts'
-import { branchStatus } from './branch-review.ts'
-import { groupStatus, standsText, unpushed } from './stack-view.ts'
 import { buildStacks, cachedStacks, parseFirstParents, parseRefs, parseWorktrees, readStacks, type StackCache } from './stacks.ts'
 
 const cleanups: (() => void)[] = []
@@ -36,8 +34,8 @@ function counting() {
 
 describe('parsing git output', () => {
   it('reads refs, worktrees and first parents', () => {
-    const refs = parseRefs('refs/heads/a\u0000abc\u0000100\u0000origin/a\u0000[ahead 2, behind 1]\u0000\u0000Do a: thing\n')
-    expect(refs).toEqual([{ ref: 'refs/heads/a', sha: 'abc', date: 100, upstream: 'origin/a', track: '[ahead 2, behind 1]', symref: '', subject: 'Do a: thing' }])
+    const refs = parseRefs('refs/heads/a\u0000abc\u0000100\u0000origin/a\u0000[ahead 2, behind 1]\u0000\u0000t1\u0000Do a: thing\n')
+    expect(refs).toEqual([{ ref: 'refs/heads/a', sha: 'abc', date: 100, upstream: 'origin/a', track: '[ahead 2, behind 1]', symref: '', tree: 't1', subject: 'Do a: thing' }])
     const worktrees = parseWorktrees('worktree /r\nHEAD 1\nbranch refs/heads/main\n\nworktree /w/x\nHEAD 2\nbranch refs/heads/ux/x\n\nworktree /w/d\nHEAD 3\ndetached\n')
     expect([...worktrees]).toEqual([
       ['main', '/r'],
@@ -109,17 +107,14 @@ describe('building stacks', () => {
     const built = buildStacks({ refs, worktrees: new Map(), firstParents: parseFirstParents('x m\ny x') })
     const [y, x] = built.stacks[0]!.branches
     expect(built.localOnly).toEqual([])
-    expect([y!.noRemote, unpushed(y!), unpushed(x!)]).toEqual([true, false, false])
-    expect(branchStatus(y!, {}).text).toBe('Ready')
-    expect(groupStatus({ kind: 'stack', ...built.stacks[0]! })).toBe('2 branches')
-    expect(standsText(y!, built)).toBe('1 commit ahead of x')
-    // A lone branch stands with the others, not on an "Only on this Mac" card that says it was never pushed.
+    expect(y!.noRemote).toBe(true)
+    // A lone branch stands with the others, not on a "Local only" card that says it was never pushed.
     const lone = buildStacks({ refs: [ref('refs/heads/main', 'm', 1), ref('refs/heads/l', 'l', 2)], worktrees: new Map(), firstParents: parseFirstParents('l m') })
     expect([lone.singles.map((b) => b.name), lone.localOnly]).toEqual([['l'], []])
     // With origin, a branch it hasn't got still says so.
     const pushedRefs = [...refs, ref('refs/remotes/origin/main', 'm', 1)]
     const withOrigin = buildStacks({ refs: pushedRefs, worktrees: new Map(), firstParents: parseFirstParents('x m\ny x') })
-    expect(branchStatus(withOrigin.byName.get('y')!, {}).text).toBe('Not pushed')
+    expect(withOrigin.byName.get('y')!.pushed).toBeFalsy()
   })
 
   it('reads ahead, behind and gone from the upstream', () => {

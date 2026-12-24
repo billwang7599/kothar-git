@@ -27,7 +27,19 @@ export type ReviewComment = {
   quote: string
   text: string
   at: string
+  // A comment on a branch's own changes in the stack pop-out, rather than on a worktree's: the branch, the tip it had
+  // when the comment was written, and the commit, when it was on one commit's diff (Commits). path is then the repo
+  // the branch was read from.
+  branch?: string
+  tip?: string
+  commit?: string
 }
+
+// The stack pop-out's comments and the worktree review's are kept in one file but never mixed: each review shows,
+// counts and sends only its own.
+export const onBranch = (c: Pick<ReviewComment, 'branch'>) => typeof c.branch === 'string'
+
+export const commentIdAt = (now: Date) => `c${now.getTime().toString(36)}${Math.random().toString(36).slice(2, 6)}`
 
 export type LineId = { old?: number; new?: number }
 
@@ -122,27 +134,40 @@ export type ReviewTarget = { path: string; repo: string; branch?: string; worker
 
 const quoteBlock = (text: string) => ['```diff', ...text.split('\n'), '```']
 
-// One message to the space's agent with every comment, grouped by checkout and file, asking it to apply them all.
+// One message to the space's agent with every comment, grouped by checkout (or branch) and file, asking it to apply
+// them all. A branch's comments name the branch, since they're on its own changes, not on what a folder has out.
 export function reviewMessage(comments: ReviewComment[], targets: ReviewTarget[]): string {
   const total = comments.length
   const lines = [
     `Please apply ${total === 1 ? 'this review comment' : `all ${total} of these review comments`} on the changes, then say briefly what you changed. Each one quotes the diff lines it's about.`,
   ]
-  const byPath = new Map<string, ReviewComment[]>()
-  for (const c of comments) byPath.set(c.path, [...(byPath.get(c.path) ?? []), c])
+  const byWhere = new Map<string, ReviewComment[]>()
+  for (const c of comments) {
+    const key = `${c.path}\n${c.branch ?? ''}`
+    byWhere.set(key, [...(byWhere.get(key) ?? []), c])
+  }
   let n = 0
-  for (const [path, list] of byPath) {
+  for (const list of byWhere.values()) {
+    const { path, branch: onBranch } = list[0]!
     const target = targets.find((t) => t.path === path)
     const branch = target?.branch ? ` on branch ${target.branch}` : ''
-    const where = target?.worker
-      ? `Subagent "${target.worker}"'s ${target.repo} worktree${branch}, at ${path}. Make these changes there, on that branch, not in the space's own checkout.`
-      : `${target?.repo ?? path}${branch}, at ${path}.`
+    const where = onBranch
+      ? `Branch ${onBranch} in ${target?.repo ?? path}, at ${path}. These are on that branch's own changes: make them on ${onBranch} and commit them there, not on whatever the folder has checked out.`
+      : target?.worker
+        ? `Subagent "${target.worker}"'s ${target.repo} worktree${branch}, at ${path}. Make these changes there, on that branch, not in the space's own worktree.`
+        : `${target?.repo ?? path}${branch}, at ${path}.`
     lines.push('', `## ${where}`)
     const ordered = [...list].sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start)
     for (const c of ordered) {
       n++
-      const group = c.group === 'uncommitted' ? 'uncommitted change' : 'committed change'
-      lines.push('', `${n}. ${lineLabel(c)} (${group}):`, ...quoteBlock(c.quote), c.text)
+      const kind = c.commit
+        ? `in commit ${c.commit}`
+        : c.branch
+          ? `branch change${c.tip ? ` as of ${c.tip.slice(0, 7)}` : ''}`
+          : c.group === 'uncommitted'
+            ? 'uncommitted change'
+            : 'committed change'
+      lines.push('', `${n}. ${lineLabel(c)} (${kind}):`, ...quoteBlock(c.quote), c.text)
     }
   }
   return lines.join('\n')

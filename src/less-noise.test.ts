@@ -53,6 +53,7 @@ function setup(dir: string) {
   const storage = memoryStorage()
   const spaceValues: Record<string, unknown> = { hideWhitespace: false }
   const opened: [string, string, number | undefined][] = []
+  let shown = false
   const chat = { id: 's1', keepsContext: true } as unknown as ChatDetail
   const host = {
     run,
@@ -72,7 +73,13 @@ function setup(dir: string) {
     spaceValues,
     opened,
     stored: () => storage.read('review-viewed.json'),
-    draw: async () => (await popup.render(chat, context)) as Extract<ExtensionView, { type: 'split' }>,
+    draw: async () => {
+      if (!shown) {
+        await popup.onAction!({ name: 'open', value: { kind: 'worktree', path: dir } } as never, chat, context)
+        shown = true
+      }
+      return (await popup.render(chat, context)) as Extract<ExtensionView, { type: 'split' }>
+    },
     act: (name: string, value?: unknown) => popup.onAction!({ name, value } as never, chat, context),
   }
 }
@@ -84,7 +91,7 @@ const views = (view: ExtensionView): ExtensionView[] => [
 ]
 const rows = (view: ExtensionView): ExtensionListItem[] => views(view).flatMap((v) => (v.type === 'list' ? v.items : []))
 const row = (view: ExtensionView, path: string) => rows(view).find((r) => r.label === path)!
-const pick = (dir: string, file: string) => ({ path: dir, group: 'uncommitted', file })
+const key = (file: string) => `uncommitted:${file}`
 
 it('names lock, minified and map files by their names, and reads generated marks from .gitattributes', () => {
   expect(generatedKind('web/package-lock.json')).toBe('lock file')
@@ -104,25 +111,24 @@ it('fetches diffs with more context, so the view has long unchanged runs to fold
   expect(diff).toContain(' line 25')
 })
 
-// The pop-out's Files, every file's section in one scroll.
+// The review: every file's section in one scroll.
 const sectionOf = (view: ExtensionView, path: string) => views(view).find((v): v is Extract<ExtensionView, { type: 'section' }> => v.type === 'section' && v.title === path)!
 const diffOf_ = (view: ExtensionView, path: string) => views(sectionOf(view, path)).find((v) => v.type === 'diff') as Extract<ExtensionView, { type: 'diff' }> | undefined
-// The checkout's row in the side list: its status line counts the files read.
-const status = (view: ExtensionView) => rows(view).find((r) => r.action?.name === 'checkout')!.description ?? ''
+// The side's count of files read.
+const status = (view: ExtensionView) => views(view).flatMap((v) => (v.type === 'text' && /^\d+ files? · \d+ read$/.test(v.text) ? [v.text] : []))[0] ?? ''
+const sectionBadges = (view: ExtensionView, path: string) => sectionOf(view, path).badges?.map((b) => b.text)
 
 it('folds a lock file with its counts, opens it when asked, and keeps the files worth reading open', async () => {
   const dir = repo()
   const { draw, act } = setup(dir)
   let view = await draw()
-  expect(row(view, 'package-lock.json').badges?.map((b) => b.text)).toEqual(['not committed', 'lock file'])
-  expect(row(view, 'src/schema.gen.ts').badges?.map((b) => b.text)).toEqual(['not committed', 'generated'])
-  expect(row(view, 'long.txt').badges?.map((b) => b.text)).toEqual(['not committed'])
-  await act('stack-tab', 'files')
-  view = await draw()
+  expect(sectionBadges(view, 'package-lock.json')).toEqual(['+2 −1', 'lock file'])
+  expect(sectionBadges(view, 'src/schema.gen.ts')).toEqual(['+1 −1', 'generated'])
+  expect(sectionBadges(view, 'long.txt')).toEqual(['+1 −1'])
   expect(sectionOf(view, 'long.txt')).toMatchObject({ open: true })
-  expect(diffOf_(view, 'long.txt')).toMatchObject({ open: 'edit@uncommitted:long.txt' })
-  expect(sectionOf(view, 'package-lock.json')).toMatchObject({ open: false, badges: expect.arrayContaining([{ text: '+2 −1', tone: 'faint' }, { text: 'lock file', tone: 'faint' }]) })
-  await act('stack-fold', { key: 'uncommitted:package-lock.json', open: true })
+  expect(diffOf_(view, 'long.txt')?.open).toMatch(/^edit@/)
+  expect(sectionOf(view, 'package-lock.json').open).toBe(false)
+  await act('fold', { key: key('package-lock.json'), open: true })
   view = await draw()
   expect(sectionOf(view, 'package-lock.json').open).toBe(true)
   expect(diffOf_(view, 'package-lock.json')).toMatchObject({ text: expect.stringContaining('"w": 3') })
@@ -138,10 +144,9 @@ it('hides whitespace changes when the space says so, keeping the file listed as 
   expect(views(view.side).find((v) => v.type === 'switch')).toBeUndefined()
   expect(row(view, 'style.css').detail).toBe('+1 −1')
   spaceValues.hideWhitespace = true
+  await act('refresh')
   view = await draw()
   expect(row(view, 'style.css').detail).toBe('whitespace only')
-  await act('stack-tab', 'files')
-  view = await draw()
   expect(views(sectionOf(view, 'style.css')).find((v) => v.type === 'empty')).toMatchObject({ text: expect.stringContaining('Only whitespace changed') })
   spaceValues.hideWhitespace = false
   await act('refresh')
@@ -149,49 +154,45 @@ it('hides whitespace changes when the space says so, keeping the file listed as 
   expect(diffOf_(view, 'style.css')).toMatchObject({ text: expect.stringContaining('+  margin: 0;') })
 })
 
-it('ticks a file read, counts it in the status line, and clears the tick when the file changes again', async () => {
+it('ticks a file read, counts it beside the files, and clears the tick when the file changes again', async () => {
   const dir = repo()
   const { draw, act } = setup(dir)
   await draw()
-  await act('viewed', pick(dir, 'long.txt'))
-  await act('viewed', pick(dir, 'style.css'))
+  await act('viewed', key('long.txt'))
+  await act('viewed', key('style.css'))
   let view = await draw()
-  expect(status(view)).toMatch(/ · 2 of 4 read$/)
+  expect(status(view)).toBe('4 files · 2 read')
   expect(row(view, 'long.txt').badges).toContainEqual({ text: 'read', tone: 'faint' })
   writeFileSync(join(dir, 'long.txt'), 'rewritten\n')
   await act('refresh')
   view = await draw()
-  expect(status(view)).toMatch(/ · 1 of 4 read$/)
+  expect(status(view)).toBe('4 files · 1 read')
   expect(row(view, 'long.txt').badges).not.toContainEqual({ text: 'read', tone: 'faint' })
   // A second click takes a tick off.
-  await act('viewed', pick(dir, 'style.css'))
+  await act('viewed', key('style.css'))
   view = await draw()
-  expect(status(view).endsWith(' read')).toBe(false)
+  expect(status(view)).toBe('4 files · 0 read')
 })
 
 it('opens a file in the editor, at the line its diff sent', async () => {
   const dir = repo()
   const { draw, act, opened } = setup(dir)
-  await draw()
-  await act('edit@uncommitted:long.txt', { line: 50 })
-  await act('edit', pick(dir, 'style.css'))
+  const view = await draw()
+  await act(diffOf_(view, 'long.txt')!.open!, { line: 50 })
+  await act(diffOf_(view, 'style.css')!.open!, {})
   expect(opened).toEqual([
     ['s1', join(dir, 'long.txt'), 50],
     ['s1', join(dir, 'style.css'), undefined],
   ])
 })
 
-it('says what an empty Git view means and what fills it', async () => {
+it('says what an empty review means', async () => {
   const dir = repo()
   sh(dir, 'add', '.')
   sh(dir, 'commit', '-q', '-m', 'second')
   const { draw } = setup(dir)
   const view = await draw()
-  expect(views(view.main).find((v) => v.type === 'empty')).toMatchObject({
-    type: 'empty',
-    title: 'No changes yet',
-    text: expect.stringContaining('When an agent edits files here'),
-  })
+  expect(views(view.main).find((v) => v.type === 'empty')).toMatchObject({ type: 'empty', text: expect.stringContaining('Nothing has changed since') })
 })
 
 it('drops ticks for files no longer listed in a shown repo, and keeps those of repos not shown', () => {
@@ -208,15 +209,14 @@ it('drops ticks for files no longer listed in a shown repo, and keeps those of r
 it('V in a diff ticks its file, and a tick for a file that left the list is dropped from storage', async () => {
   const dir = repo()
   const { draw, act, stored } = setup(dir)
-  await draw()
-  await act('stack-tab', 'files')
   let view = await draw()
-  expect(diffOf_(view, 'long.txt')).toMatchObject({ viewed: 'viewed@uncommitted:long.txt' })
-  await act('viewed@uncommitted:long.txt')
-  await act('viewed', pick(dir, 'style.css'))
+  const viewed = diffOf_(view, 'long.txt')!.viewed!
+  expect(viewed).toMatch(/^viewed@/)
+  await act(viewed)
+  await act('viewed', key('style.css'))
   view = await draw()
-  expect(status(view)).toMatch(/ · 2 of 4 read$/)
-  expect(sectionOf(view, 'long.txt').buttons![0]).toMatchObject({ label: 'Mark as unread' })
+  expect(status(view)).toBe('4 files · 2 read')
+  expect(sectionOf(view, 'long.txt').buttons!.at(-1)).toMatchObject({ label: 'Read', pressed: true })
   execFileSync('git', ['-C', dir, 'checkout', '--', 'style.css'])
   await act('refresh')
   await draw()

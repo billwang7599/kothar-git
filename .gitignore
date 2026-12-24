@@ -1,3 +1,4 @@
-node_modules/
+node_modules
 main.mjs
-kothar/
+/kothar
+tsconfig.kothar.json

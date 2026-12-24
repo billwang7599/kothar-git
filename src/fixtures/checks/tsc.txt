@@ -1,2 +1,0 @@
-src/b.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.
-src/b.ts(3,12): error TS2339: Property 'nope' does not exist on type 'string'.

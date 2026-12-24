@@ -8,7 +8,7 @@
     "kothar": "node scripts/clone-kothar.mjs",
     "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node24 --outfile=main.mjs --banner:js=\"// Kothar's Git extension (MIT). Source: https://github.com/billwang7599/kothar-git\"",
     "check": "node scripts/check.mjs",
-    "typecheck": "tsc -p .",
+    "typecheck": "node scripts/typecheck.mjs",
     "test": "vitest run"
   },
   "devDependencies": {

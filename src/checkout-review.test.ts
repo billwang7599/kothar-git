@@ -86,49 +86,47 @@ const views = (view: ExtensionView): ExtensionView[] => [
 ]
 const rows = (view: ExtensionView) => views(view).flatMap((v) => (v.type === 'list' ? v.items : []))
 const texts = (view: ExtensionView) => views(view).flatMap((v) => (v.type === 'text' || v.type === 'heading' ? [v.text] : []))
-const tabs = (view: ExtensionView) => (views(view).find((v) => v.type === 'segmented') as Extract<ExtensionView, { type: 'segmented' }>).options.map((o) => o.label)
+const tabs = (view: ExtensionView) => (views(view).find((v) => v.type === 'segmented') as Extract<ExtensionView, { type: 'segmented' }> | undefined)?.options.map((o) => o.label)
+const fileSections = (view: ExtensionView) => views(view).filter((v): v is Extract<ExtensionView, { type: 'section' }> => v.type === 'section' && v.children.some((c) => c.type === 'diff'))
 
-it("opens a subagent's card on the pull-request-style review, with only its own files and its uncommitted ones marked", async () => {
+it("opens a subagent's row on the review: its own files, its uncommitted ones marked, and what it's compared with", async () => {
   const { dir, start } = subagentCopy()
   const { draw, act } = setup(dir, start)
-  const card = views(await draw(PANEL)).find((v): v is Extract<ExtensionView, { type: 'section' }> => v.type === 'section')!
-  expect(card).toMatchObject({ title: 'FIX', popup: REVIEW, action: { name: 'popout', value: { path: dir } } })
-  await act(card.action, PANEL)
+  const row = rows(await draw(PANEL)).find((r) => r.label === 'FIX')!
+  expect(row).toMatchObject({ popup: REVIEW, action: { name: 'open', value: { kind: 'worktree', path: dir } } })
+  expect(row.description).toMatch(/^Subagent done, waiting for you · 3 files · /)
+  await act(row.action, PANEL)
 
-  const overview = await draw(REVIEW)
-  // Its own work: one committed file and two not committed; none of the three files waiting below it.
-  expect(tabs(overview)).toEqual(['Overview', 'Files 3', 'Commits 1'])
-  const files = rows(overview).filter((r) => r.action?.name === 'stack-goto')
-  expect(files.map((r) => [r.label, r.badges?.some((b) => b.text === 'not committed') ?? false])).toEqual([
+  const review = await draw(REVIEW)
+  // What it is and what it's compared with, at the top.
+  expect(texts(review)).toEqual(expect.arrayContaining(['FIX']))
+  expect(texts(review).join('\n')).toMatch(/A subagent’s worktree\. The subagent is done and waiting for you/)
+  expect(texts(review).join('\n')).toMatch(/Compared with kothar\/app, where the subagent started/)
+  // Its own work only: one committed file and two not committed, none of the three files waiting below it.
+  expect(tabs(review)).toEqual(['All changes · 3 files', 'By commit · 1'])
+  expect(fileSections(review).map((s) => [s.title, s.badges?.some((b) => b.text === 'not committed') ?? false])).toEqual([
     ['a.txt', true],
     ['new.txt', true],
     ['own.txt', false],
   ])
-  expect(texts(overview)).toEqual(expect.arrayContaining(['FIX', 'Adds the file the fix needs.', 'Merge, Squash, Keep or Discard it under its report in the chat.']))
-  expect(texts(overview).some((t) => t.startsWith('3 files changed'))).toBe(true)
-  expect(texts(overview).join('\n')).not.toMatch(/x1\.txt/)
-
-  // Files: every diff in one scroll, the uncommitted ones included.
-  await act({ name: 'stack-tab', value: 'files' }, REVIEW)
-  const all = await draw(REVIEW)
-  const diffs = views(all).flatMap((v) => (v.type === 'diff' ? [v.text] : []))
-  expect(diffs).toHaveLength(3)
+  const diffs = views(review).flatMap((v) => (v.type === 'diff' ? [v.text] : []))
   expect(diffs.join('\n')).toContain('+TWO')
   expect(diffs.join('\n')).toContain('+fresh')
   expect(diffs.join('\n')).toContain('+mine')
   expect(diffs.join('\n')).not.toContain('x1.txt')
+  // Nothing to stage, commit, push, merge or discard here.
+  expect(views(review).some((v) => v.type === 'button' && /stage|commit|push|merge|squash|discard|keep/i.test(v.label))).toBe(false)
 
-  // Commits: only its own.
-  await act({ name: 'stack-tab', value: 'commits' }, REVIEW)
+  // By commit: only its own.
+  await act({ name: 'view', value: 'commits' }, REVIEW)
   const commits = await draw(REVIEW)
-  expect(rows(commits).filter((r) => r.action?.name === 'stack-commit').map((r) => r.label)).toEqual(['Own: one file'])
+  expect(rows(commits).filter((r) => r.action?.name === 'commit').map((r) => r.label)).toEqual(['Own: one file'])
 })
 
-it('shows no Commits tab for a copy with nothing committed of its own', async () => {
+it('shows no By commit for a worktree with nothing committed of its own', async () => {
   const { dir } = subagentCopy()
   const head = sh(dir, 'rev-parse', 'HEAD').trim()
   const { draw, act } = setup(dir, head)
-  await act({ name: 'popout', value: { path: dir } }, PANEL)
-  const view = await draw(REVIEW)
-  expect(tabs(view)).toEqual(['Overview', 'Files 2'])
+  await act({ name: 'open', value: { kind: 'worktree', path: dir } }, PANEL)
+  expect(tabs(await draw(REVIEW))).toBeUndefined()
 })

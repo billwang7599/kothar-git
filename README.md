@@ -2,13 +2,43 @@
 
 The Git extension for [Kothar](https://github.com/billwang7599/kothar), a desktop app for running coding agents.
 
-See each git folder's branch, changes and pull request, and review changes like a pull request.
+Look at the changes in your worktrees and pull requests, and comment on lines for the agent. The Git tab only shows
+and comments: to commit, push, merge or clean up, ask the agent in the chat.
 
-- **A Git tab** in every space with git folders: one card a checkout, with its branch shown under its status ("On main"), how far it is from its upstream, how much changed, and its pull request when `gh` is signed in.
-- **A review like a pull request's:** a pop-out with each changed file's diff, where you comment on lines and send every comment to the agent at once.
-- **Branches as stacks,** each opening in a pop-out where you can try a branch or delete one.
-- **Checks and problems** from the project's own tools (tsc, eslint, ruff, clippy and others), shown beside the diff.
-- **Cleanup:** merged checkouts and their branches are removed after a turn, unless you turn that off.
+- **One list in the Git tab,** each row named by what it is, never by a branch name:
+  - **Changes being made now:** worktrees with changes, yours and each subagent's, named by the subagent's task, with
+    whether it's still working or waiting for you, and how much changed ("2 files · +10 −0 · partly committed").
+  - **Pull requests:** one row each, by its title and number, newest first, as of your last Fetch ("#42 · Stacked on
+    #41 · 3 days ago"), marked when its checks fail. The heading counts pull requests only.
+  - **Not on GitHub yet** (or **No pull request yet** when some are pushed): branches with no pull request, folded, with
+    their own count.
+  - Long lists show a page at a time with **Show more**, and a search box finds titles, numbers and branch names.
+- **One review for all of them:** a row opens straight on its files and diffs. The top says what it is, what it's
+  compared with ("Compared with #41, the pull request below it in its stack. Only this pull request’s own changes
+  show"), its size, and whether it's on GitHub or only on this Mac. **By commit** shows the same changes a commit at a
+  time.
+- **Comment on lines:** click a line in a diff (Shift-click a second for a range), type, save. Comments show under their
+  lines, with Edit and Delete. Beside the files, **N comments waiting** and **Send** give every comment to the agent in
+  one message; then it says they went. A comment is kept on the exact lines you saw, quoted, even if the file changed
+  while you typed. Unsent comments are kept on your computer, through closing the review,
+  switching items and a restart.
+- **Only what's new since you read it:** **Mark as read** folds a file away; if it changes afterwards (say, the agent's
+  fix), it opens again showing only that change, marked "changed since you read it", with the whole change one click
+  away. This works for pull requests and branches too. **Hide whitespace-only changes** and next/previous file keys
+  (Alt+J, Alt+K) are in the files' **⋯**.
+- **A stopped merge says so:** a merge, rebase, cherry-pick or revert that stopped on conflicts shows as a line at the
+  top of the review, with its files marked. Ask the agent in the chat to finish or undo it.
+- **Fetch, only when you ask:** the tab's Fetch button runs `git fetch --prune` and asks GitHub (through `gh`) about pull
+  requests. Nothing else in the extension reaches past your computer: drawing the tab, a turn ending, the cleanup and
+  **Read git again** read only local git and what the last Fetch found. If it can't reach the remote or `gh` isn't
+  signed in, the tab says so with Try again. What it found is kept, so it's still there after a restart.
+- **Light on a busy space:** with many subagent worktrees, the tab reads the changes of those still working, then the
+  first dozen of the rest (waiting for review first); the others are counted, and **Check 24 more** reads the next
+  ones. After an agent's edit or command, only its own worktree is read again; a commit to the branch the others count
+  from is seen from git's files, without reading them all. At most five git processes run at once.
+- **Cleanup:** merged worktrees and their branches are removed after a turn or a Fetch, unless you turn that off. It
+  goes by what's already on your computer (a pull request merged as of the last Fetch, or a branch merged and deleted
+  on the remote as of the last fetch, yours or an agent's), so it never fetches or calls GitHub itself.
 
 It's a community extension: Kothar doesn't ship it or turn it on for you. Install it from Kothar's Marketplace (⌘⇧X),
 then turn it on. It uses only Kothar's public [extension API](https://github.com/billwang7599/kothar/blob/main/packages/extension-api/index.ts),
@@ -32,6 +62,9 @@ npm run check       # checks main.mjs and manifest.json with Kothar's own checks
 ```
 
 The tests start Kothar's core with this extension, as Kothar runs it. They never call a real model or engine.
+
+With `KOTHAR_DIR` set to a Kothar source folder (its packages installed), the typecheck, tests and check all use it
+instead of `./kothar`.
 
 To try a change in Kothar, build it, then in Kothar's Marketplace click **⋯** in the header, **Install from folder…**,
 and pick this folder.

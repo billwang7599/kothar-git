@@ -83,6 +83,39 @@ export function saveViewed(storage: ExtensionStorage, viewed: Record<string, str
   else storage.remove(VIEWED_FILE)
 }
 
+// Files read once and changed since: by view key, the blob each was read at. A tick that goes because its file changed
+// leaves its blob here, so Files changed can show only what's new since; ticking the file again clears it.
+export const READ_AT_FILE = 'review-read-at.json'
+
+export function loadReadAt(storage: ExtensionStorage): Record<string, string> {
+  try {
+    const saved = JSON.parse(storage.read(READ_AT_FILE) ?? '{}')
+    return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {}
+  } catch {
+    return {}
+  }
+}
+
+export function saveReadAt(storage: ExtensionStorage, readAt: Record<string, string>) {
+  if (Object.keys(readAt).length) storage.write(READ_AT_FILE, `${JSON.stringify(readAt, null, 2)}\n`)
+  else storage.remove(READ_AT_FILE)
+}
+
+/** The file's blob as it is on disk now, written into the repo's objects (local only) so it can be diffed later. */
+export async function keepBlob(run: Run, cwd: string, file: string): Promise<string | undefined> {
+  if (!existsSync(join(cwd, file))) return undefined
+  const result = await run('git', ['-C', cwd, 'hash-object', '-w', '--', file], { cwd, timeoutMs: 30_000 })
+  return result.code === 0 ? result.stdout.trim() || undefined : undefined
+}
+
+/** What changed in a file between two blobs, as a diff of that file (git's blob headers named as the file). */
+export async function blobDiff(run: Run, cwd: string, file: string, from: string, to: string, whitespace = false): Promise<string | undefined> {
+  const result = await run('git', ['-C', cwd, 'diff', `-U${DIFF_CONTEXT}`, ...(whitespace ? ['-w'] : []), from, to], { cwd, timeoutMs: 30_000 })
+  if (result.code !== 0 || !result.stdout.includes('\n@@')) return undefined
+  const body = result.stdout.slice(result.stdout.indexOf('\n@@') + 1)
+  return `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n${body}`
+}
+
 /** Each file's blob id now (working tree if uncommitted, else HEAD; "gone" once deleted), to tell if it changed. */
 export async function fingerprints(run: Run, cwd: string, group: Group, files: string[]): Promise<Map<string, string>> {
   const found = new Map<string, string>()

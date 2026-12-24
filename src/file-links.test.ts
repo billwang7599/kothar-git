@@ -89,8 +89,10 @@ describe('file links in Git', () => {
     const dir = repo()
     const t = setup([{ path: dir, git: true }])
     expect(await t.open(join(dir, 'cart.ts'), 40)).toBe(true)
-    const diff = find(mainOf(await t.draw()), 'diff')!
-    expect(diff.key).toContain('cart.ts')
+    const view = mainOf(await t.draw())
+    const section = views(view).find((v) => v.type === 'section' && v.title === 'cart.ts')!
+    expect(section).toMatchObject({ goTo: expect.any(String) })
+    const diff = find(section, 'diff')!
     expect(diff.goTo).toEqual({ key: expect.any(String), line: 40 })
     // Each click jumps again, with a key of its own.
     await t.open(join(dir, 'cart.ts'), 40)
@@ -108,7 +110,7 @@ describe('file links in Git', () => {
     expect(views(main).find((v) => v.type === 'button' && v.label === 'Open in editor')).toMatchObject({
       action: { name: 'edit', value: { path: dir, file: 'docs/guide.md', line: 3 } },
     })
-    await t.act('open', { path: dir, group: 'uncommitted', file: 'cart.ts' })
+    await t.act('goto', 'uncommitted:cart.ts')
     main = mainOf(await t.draw())
     expect(find(main, 'code')).toBeUndefined()
     expect(find(main, 'diff')!.goTo).toBeUndefined()
