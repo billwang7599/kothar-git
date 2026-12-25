@@ -5,7 +5,9 @@
 import { readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
-export type RareReads = { upstream?: string; hasHead?: string; defaultBase?: string; remotes?: string }
+// upstreamRemote and upstreamRef: where the upstream really is, as git's config says (remote name, or '.' for a local
+// branch; the branch's full ref there), never guessed by splitting upstream at a slash.
+export type RareReads = { upstream?: string; upstreamRemote?: string; upstreamRef?: string; hasHead?: string; defaultBase?: string; remotes?: string }
 
 // The repo's git folder (a worktree's own, which holds its HEAD) and the folder it shares with its main checkout (refs,
 // config). undefined when .git can't be read.

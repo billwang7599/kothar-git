@@ -3,11 +3,10 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import type { ExtensionListItem, ExtensionView } from '@kothar/extension-api'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { anchorOf, diffRows } from './review.ts'
-import { checkoutOverview } from './checkout-review.ts'
-import { checkoutHead, diffOf, filesOf, parseNumstat, repoState, type RepoState } from './index.ts'
+import { diffOf, parseNumstat, repoState } from './index.ts'
+import { reviewOf, texts, views } from './review-kit.test-helper.ts'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -32,27 +31,8 @@ function repo() {
 
 const run: Parameters<typeof repoState>[0] = (command, args, options) => sandboxingMachine.run(command, args, { ...options, cwd: options?.cwd ?? process.cwd() })
 const target = (dir: string) => ({ folder: dir, path: dir })
-const items = (view: ExtensionView | ExtensionView[]): ExtensionListItem[] =>
-  Array.isArray(view) ? view.flatMap(items) : view.type === 'list' ? view.items : 'children' in view && Array.isArray(view.children) ? view.children.flatMap(items) : []
-// A checkout's review, on its Overview.
-const overview = (state: RepoState) =>
-  checkoutOverview({
-    path: state.target.path,
-    tab: 'overview',
-    rows: filesOf(state),
-    more: 0,
-    commits: [],
-    moreCommits: 0,
-    summary: '',
-    checks: [],
-    problems: new Map(),
-    stale: false,
-    comments: [],
-    diffs: undefined,
-    folds: new Map(),
-    onDisk: () => false,
-    empty: { type: 'empty', text: 'No changes' },
-  })
+// The rows of the review's Files list.
+const fileRows = (view: Parameters<typeof views>[0]) => views(view).flatMap((v) => (v.type === 'list' ? v.items : []))
 
 it('reads numstat -z, renames included, and plain numstat', () => {
   expect(parseNumstat('1\t2\ta.txt\n-\t-\tlogo.png\n')).toEqual([
@@ -66,15 +46,14 @@ it('reads numstat -z, renames included, and plain numstat', () => {
   ])
 })
 
-it('finds a rename, shows it as "a → b", diffs it with both paths, and anchors comments in the new lines', async () => {
+it('finds a rename, shows its new name with the old one under it, diffs it with both paths, and anchors comments in the new lines', async () => {
   const dir = repo()
   sh(dir, 'mv', 'old name.txt', 'new name.txt')
   writeFileSync(join(dir, 'new name.txt'), Array.from({ length: 20 }, (_, i) => `line ${i === 4 ? 'FIVE' : i + 1}`).join('\n') + '\n')
   const state = await repoState(run, target(dir))
   expect(state.uncommitted).toEqual([expect.objectContaining({ path: 'new name.txt', from: 'old name.txt', added: 1, removed: 1 })])
-  const row = items(overview(state))[0]!
-  expect(row.label).toBe('old name.txt → new name.txt')
-  expect(row.key).toBe('uncommitted:new name.txt')
+  const row = fileRows(await reviewOf(dir).open()).find((r) => r.key === 'uncommitted:new name.txt')!
+  expect(row.description).toBe('Renamed from old name.txt')
   const diff = await diffOf(run, state, 'uncommitted', 'new name.txt')
   expect(diff).toContain('rename from old name.txt')
   expect(diff).toContain('+line FIVE')
@@ -83,7 +62,7 @@ it('finds a rename, shows it as "a → b", diffs it with both paths, and anchors
   expect(anchorOf(rows, at, at)).toMatchObject({ from: { new: 5 }, quote: '+line FIVE' })
 })
 
-it('marks a file staged, or partly staged, on its row, with no hover text, and leaves the rest alone', async () => {
+it('reads which files are staged, or partly staged', async () => {
   const dir = repo()
   writeFileSync(join(dir, 'a.txt'), 'ONE\n')
   writeFileSync(join(dir, 'b.txt'), 'BEE\n')
@@ -93,29 +72,16 @@ it('marks a file staged, or partly staged, on its row, with no hover text, and l
   const state = await repoState(run, target(dir))
   const staged = Object.fromEntries(state.uncommitted.map((f) => [f.path, f.staged]))
   expect(staged).toEqual({ 'a.txt': 'all', 'b.txt': 'part', 'old name.txt': undefined })
-  const rows = items(overview(state))
-  const row = (path: string) => rows.find((r) => r.label === path)!
-  expect(row('a.txt').badges).toEqual([{ text: 'not committed', tone: 'muted' }, { text: 'staged', tone: 'faint' }])
-  expect(row('b.txt').badges).toEqual([{ text: 'not committed', tone: 'muted' }, { text: 'partly staged', tone: 'faint' }])
-  expect(row('old name.txt').badges).toEqual([{ text: 'not committed', tone: 'muted' }])
-  // A row opens its diff: it says what it is, not what a click does.
-  for (const path of ['a.txt', 'b.txt', 'old name.txt']) expect(row(path).hint).toBeUndefined()
 })
 
-it('says "not pushed" only for a branch with commits in a repo with a remote', async () => {
-  // The status line's words, after the counts.
-  const header = async (dir: string) => {
-    const row = checkoutHead(await repoState(run, target(dir)))[1]!
-    const line = row.type === 'row' ? row.children.find((v) => v.type === 'text') : undefined
-    return line?.type === 'text' ? line.text.split(' · ') : []
-  }
+it('says "not pushed: only on this Mac" only for a worktree with commits in a repo with a remote', async () => {
+  // The review's line on where the work is.
+  const where = async (dir: string) => texts(await reviewOf(dir).open()).join('\n')
   const dir = repo()
   sh(dir, 'checkout', '-q', '-b', 'work')
   writeFileSync(join(dir, 'a.txt'), 'two\n')
   sh(dir, 'commit', '-q', '-am', 'second')
-  expect(await header(dir)).not.toContain('not pushed')
+  expect(await where(dir)).toContain('Only on this Mac (the repo has no remote).')
   sh(dir, 'remote', 'add', 'origin', 'https://example.invalid/r.git')
-  expect(await header(dir)).toContain('not pushed')
-  sh(dir, 'checkout', '-q', '-b', 'empty', 'main')
-  expect(await header(dir)).not.toContain('not pushed')
+  expect(await where(dir)).toContain('not pushed: only on this Mac.')
 })

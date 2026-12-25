@@ -27,55 +27,68 @@ function fakeRun(answers: Record<string, Answer>) {
     const [dir, rest] = command === 'git' && args[0] === '-C' ? [args[1], args.slice(2)] : ['', args]
     const key = [command, ...rest].join(' ')
     calls.push(dir ? `${dir}: ${key}` : key)
-    const removing = key.startsWith('git worktree remove') || key.startsWith('git branch -D')
+    const removing = /^git (worktree remove|branch -D|update-ref -d|config --remove-section)/.test(key)
     const answer = answers[key] ?? (removing ? '' : { code: 1 })
     return typeof answer === 'string'
       ? { code: 0, stdout: answer, stderr: '' }
       : { code: answer.code, stdout: answer.stdout ?? '', stderr: 'failed' }
   }
-  return { run, calls, removals: () => calls.filter((c) => /worktree remove|branch -D/.test(c)) }
+  return { run, calls, removals: () => calls.filter((c) => /worktree remove|branch -D|update-ref -d/.test(c)) }
 }
+
+// The repo's branches and remote refs with each branch's upstream, read once a sweep.
+const UPSTREAMS = 'git for-each-ref --format=%(refname)%00%(upstream) refs/heads refs/remotes'
 
 const checkout: Checkout = { folder: '/repo', path: '/work/s1/repo', branch: 'kothar/space', from: 'main' }
+// The branches' tips: feat/x's is the merged pull request's commit; kothar/space is the branch Kothar made.
+const X = 'a'.repeat(40)
+const K = 'b'.repeat(40)
+const tips = (branch: string, sha: string) => ({
+  [`git rev-parse --verify --quiet refs/heads/${branch}^{commit}`]: sha,
+  [`git for-each-ref --format=%(objectname)%00%(worktreepath) refs/heads/${branch}`]: sha,
+})
 const clean = {
   'git symbolic-ref --quiet --short HEAD': 'feat/x',
-  'git status --porcelain': '',
-  'git merge-base --is-ancestor kothar/space feat/x': '',
+  'git status --porcelain -z --ignored=matching': '',
+  ...tips('feat/x', X),
+  ...tips('kothar/space', K),
+  [`git merge-base --is-ancestor ${K} ${X}`]: '',
 }
 
+// What the last Fetch found: feat/x's pull request #12, merged (or in another state), at feat/x's tip.
+const known = (state = 'MERGED', number = 12, head = X) => (_path: string, _branch: string) => ({ number, state, head })
+const merged = known()
+
 describe('cleaning up a checkout', () => {
-  it('removes it and its branches once gh says the pull request is merged', async () => {
-    const fake = fakeRun({ ...clean, 'gh pr view feat/x --json number,state': '{"number":12,"state":"MERGED"}' })
-    expect(await cleanupCheckout(fake.run, checkout, '/work/s1')).toEqual({
+  it('removes it and its branches once the last Fetch found its pull request merged', async () => {
+    const fake = fakeRun(clean)
+    expect(await cleanupCheckout(fake.run, checkout, '/work/s1', () => true, merged)).toEqual({
       removed: true,
       branch: 'feat/x',
       reason: 'its pull request #12 was merged',
     })
     expect(fake.removals()).toEqual([
       '/repo: git worktree remove /work/s1/repo',
-      '/repo: git branch -D feat/x',
-      '/repo: git branch -D kothar/space',
+      `/repo: git update-ref -d refs/heads/feat/x ${X}`,
+      `/repo: git update-ref -d refs/heads/kothar/space ${K}`,
     ])
   })
 
   it('keeps the branch Kothar made when it has work the merged branch lacks', async () => {
     const fake = fakeRun({
       ...clean,
-      'git merge-base --is-ancestor kothar/space feat/x': { code: 1 },
-      'gh pr view feat/x --json number,state': '{"number":12,"state":"MERGED"}',
+      [`git merge-base --is-ancestor ${K} ${X}`]: { code: 1 },
     })
-    await cleanupCheckout(fake.run, checkout, '/work/s1')
-    expect(fake.removals()).toEqual(['/repo: git worktree remove /work/s1/repo', '/repo: git branch -D feat/x'])
+    await cleanupCheckout(fake.run, checkout, '/work/s1', () => true, merged)
+    expect(fake.removals()).toEqual(['/repo: git worktree remove /work/s1/repo', `/repo: git update-ref -d refs/heads/feat/x ${X}`])
   })
 
-  it('without gh, removes a pushed branch whose upstream is gone and whose tip is on the default branch', async () => {
+  it('without a known pull request, removes a pushed branch whose upstream is gone and whose tip is on the default branch', async () => {
     const fake = fakeRun({
       ...clean,
-      'gh pr view feat/x --json number,state': { code: null },
-      'git fetch --prune --quiet': '',
-      'git for-each-ref --format=%(upstream:track) refs/heads/feat/x': '[gone]',
+      [UPSTREAMS]: 'refs/heads/feat/x\0refs/remotes/origin/feat/x\nrefs/heads/main\0refs/remotes/origin/main\nrefs/remotes/origin/main\0',
       'git symbolic-ref --short refs/remotes/origin/HEAD': 'origin/main',
-      'git merge-base --is-ancestor feat/x origin/main': '',
+      [`git merge-base --is-ancestor ${X} origin/main`]: '',
     })
     expect(await cleanupCheckout(fake.run, checkout, '/work/s1')).toMatchObject({
       removed: true,
@@ -86,9 +99,9 @@ describe('cleaning up a checkout', () => {
   it("keeps a branch that was never pushed, even when it's level with the default branch", async () => {
     const fake = fakeRun({
       ...clean,
-      'git for-each-ref --format=%(upstream:track) refs/heads/feat/x': '',
+      [UPSTREAMS]: 'refs/heads/feat/x\0\nrefs/heads/main\0refs/remotes/origin/main\nrefs/remotes/origin/main\0',
       'git symbolic-ref --short refs/remotes/origin/HEAD': 'origin/main',
-      'git merge-base --is-ancestor feat/x origin/main': '',
+      [`git merge-base --is-ancestor ${X} origin/main`]: '',
     })
     expect(await cleanupCheckout(fake.run, checkout, '/work/s1')).toEqual({ removed: false, why: 'not merged' })
     expect(fake.removals()).toEqual([])
@@ -97,26 +110,25 @@ describe('cleaning up a checkout', () => {
   it('keeps a checkout with uncommitted or untracked files', async () => {
     const fake = fakeRun({
       ...clean,
-      'git status --porcelain': '?? notes.txt',
-      'gh pr view feat/x --json number,state': '{"number":12,"state":"MERGED"}',
+      'git status --porcelain -z --ignored=matching': '?? notes.txt',
     })
-    const kept = await cleanupCheckout(fake.run, checkout, '/work/s1')
+    const kept = await cleanupCheckout(fake.run, checkout, '/work/s1', () => true, merged)
     expect(kept).toEqual({ removed: false, why: 'uncommitted changes' })
     expect(fake.removals()).toEqual([])
   })
 
   it("never touches the user's own checkout, or a path outside the space's work folder", async () => {
-    const fake = fakeRun({ ...clean, 'gh pr view feat/x --json number,state': '{"number":12,"state":"MERGED"}' })
+    const fake = fakeRun(clean)
     const own = { ...checkout, path: '/repo' }
-    expect(await cleanupCheckout(fake.run, own, '/work/s1')).toMatchObject({ removed: false })
+    expect(await cleanupCheckout(fake.run, own, '/work/s1', () => true, merged)).toMatchObject({ removed: false })
     expect(await cleanupCheckout(fake.run, checkout, '/work/s2')).toMatchObject({ removed: false })
     expect(await cleanupCheckout(fake.run, checkout, undefined)).toMatchObject({ removed: false })
     expect(fake.calls).toEqual([])
   })
 
   it('keeps it when a chat starts running before the removal', async () => {
-    const fake = fakeRun({ ...clean, 'gh pr view feat/x --json number,state': '{"number":12,"state":"MERGED"}' })
-    expect(await cleanupCheckout(fake.run, checkout, '/work/s1', () => false)).toEqual({
+    const fake = fakeRun(clean)
+    expect(await cleanupCheckout(fake.run, checkout, '/work/s1', () => false, merged)).toEqual({
       removed: false,
       why: 'in use by a running chat',
     })
@@ -124,16 +136,14 @@ describe('cleaning up a checkout', () => {
   })
 
   it('keeps a checkout git refuses to remove, such as one whose own folder is gone, and deletes no branch', async () => {
-    const merged = { 'gh pr view feat/x --json number,state': '{"number":12,"state":"MERGED"}' }
-    const fake = fakeRun({ ...clean, ...merged, 'git worktree remove /work/s1/repo': { code: 128 } })
-    expect(await cleanupCheckout(fake.run, checkout, '/work/s1')).toEqual({ removed: false, why: 'git kept it: failed' })
+    const fake = fakeRun({ ...clean, 'git worktree remove /work/s1/repo': { code: 128 } })
+    expect(await cleanupCheckout(fake.run, checkout, '/work/s1', () => true, merged)).toEqual({ removed: false, why: 'git kept it: failed' })
     expect(fake.removals()).toEqual(['/repo: git worktree remove /work/s1/repo'])
   })
 
   it('says so when the checkout went but git kept its branch', async () => {
-    const merged = { 'gh pr view feat/x --json number,state': '{"number":12,"state":"MERGED"}' }
-    const fake = fakeRun({ ...clean, ...merged, 'git branch -D feat/x': { code: 1 } })
-    expect(await cleanupCheckout(fake.run, checkout, '/work/s1')).toEqual({
+    const fake = fakeRun({ ...clean, [`git update-ref -d refs/heads/feat/x ${X}`]: { code: 1 } })
+    expect(await cleanupCheckout(fake.run, checkout, '/work/s1', () => true, merged)).toEqual({
       removed: true,
       branch: 'feat/x',
       reason: 'its pull request #12 was merged',
@@ -144,9 +154,20 @@ describe('cleaning up a checkout', () => {
   it('keeps a detached checkout, and one where git status fails', async () => {
     const detached = fakeRun({ ...clean, 'git symbolic-ref --quiet --short HEAD': { code: 1 } })
     expect(await cleanupCheckout(detached.run, checkout, '/work/s1')).toMatchObject({ removed: false })
-    const broken = fakeRun({ ...clean, 'git status --porcelain': { code: 128 } })
+    const broken = fakeRun({ ...clean, 'git status --porcelain -z --ignored=matching': { code: 128 } })
     expect(await cleanupCheckout(broken.run, checkout, '/work/s1')).toMatchObject({ removed: false })
     expect([...detached.removals(), ...broken.removals()]).toEqual([])
+  })
+
+  it('never fetches or asks GitHub: an open pull request, or none known, goes by local refs alone', async () => {
+    const fake = fakeRun({ ...clean, [UPSTREAMS]: 'refs/heads/feat/x\0\nrefs/heads/main\0refs/remotes/origin/main\nrefs/remotes/origin/main\0' })
+    expect(await cleanupCheckout(fake.run, checkout, '/work/s1', () => true, known('OPEN'))).toEqual({ removed: false, why: 'not merged' })
+    expect(await cleanupCheckout(fake.run, checkout, '/work/s1')).toEqual({ removed: false, why: 'not merged' })
+    const copies = await cleanupSubagentCopies(fake.run, { workerCheckouts: [{ ...checkout, path: '/', worker: 'w', name: 'w', state: 'review' }] })
+    expect(copies).toEqual([])
+    expect(await cleanupStrayWorktrees(fake.run, { workDir: '/work/s1', checkouts: [checkout] })).toEqual([])
+    expect(fake.calls.filter((c) => /^gh |git fetch|git pull|ls-remote/.test(c.replace(/^[^:]*: /, '')))).toEqual([])
+    expect(fake.calls.length).toBeGreaterThan(0)
   })
 })
 
@@ -229,13 +250,19 @@ describe('after a turn, with real git', () => {
     const stray = join(dirname(path), 'stray')
     await send()
     const notes = () => chat().entries.flatMap((e) => (e.type === 'extension.note' ? [e.text] : []))
-    return { repo, path, stray, chat, notes, send }
+    // The Git tab's Fetch button: the only thing that fetches.
+    const fetch = () => handle({ type: 'extension.panel.action', chatId: id, extension: 'git', panel: 'changes', action: { name: 'fetch' } })
+    return { repo, path, stray, chat, notes, send, fetch }
   }
 
-  it('removes the merged checkout and its branch, notes it, and the next message makes a new checkout', async () => {
+  it('removes the merged checkout and its branch once the user fetches, notes it, and the next message makes a new checkout', async () => {
     const t = await merged(true)
+    // The turn's end didn't fetch, so this computer doesn't know yet that feat/x was merged and deleted.
+    expect(existsSync(t.path)).toBe(true)
+    expect(sh(t.repo, 'branch', '-r')).toContain('origin/feat/x')
+    t.fetch()
     await until(() => t.notes().some((n) => n.startsWith('Removed')))
-    expect(t.notes()).toContain('Removed the checkout of feat/x: it was merged into origin/main')
+    expect(t.notes()).toContain('Removed the worktree of feat/x: it was merged into origin/main')
     expect(existsSync(t.path)).toBe(false)
     expect(sh(t.repo, 'branch', '--list', 'feat/x')).toBe('')
     // The user's own checkout is as it was.
@@ -246,8 +273,10 @@ describe('after a turn, with real git', () => {
     expect(existsSync(t.chat().worktrees![t.repo]!.path)).toBe(true)
   })
 
-  it('leaves everything when the setting is off', async () => {
+  it('leaves everything when the setting is off, even after a Fetch', async () => {
     const t = await merged(false)
+    t.fetch()
+    await until(() => !sh(t.repo, 'branch', '-r').includes('origin/feat/x'))
     // real-time: absence check: nothing is removed with the setting off
     await new Promise((r) => setTimeout(r, 300))
     expect(existsSync(t.path)).toBe(true)
@@ -315,6 +344,9 @@ describe("cleaning up an agent's other worktrees, with real git", () => {
     const local = branchIn(remote, join(workDir, 'local'), 'local', { push: false })
     const outside = branchIn(remote, join(tempDir(), 'outside'), 'outside')
 
+    // The cleanup never fetches, so without one it doesn't know the branches went; after the user's Fetch it does.
+    expect(await cleanupStrayWorktrees(run, space)).toEqual([])
+    sh(repo, 'fetch', '-q', '--prune')
     expect(await cleanupStrayWorktrees(run, space)).toEqual([merged])
     expect(existsSync(merged)).toBe(false)
     expect(sh(repo, 'worktree', 'list', '--porcelain')).not.toContain(merged)
@@ -334,6 +366,7 @@ describe("cleaning up an agent's other worktrees, with real git", () => {
     const remote = repoWithOrigin()
     const { workDir, space } = spaceOf(remote)
     const merged = branchIn(remote, join(workDir, 'merged'), 'merged')
+    sh(remote.repo, 'fetch', '-q', '--prune')
 
     expect(await cleanupStrayWorktrees(run, space, () => false)).toEqual([])
     let checks = 0
@@ -358,11 +391,11 @@ describe('subagents’ copies merged outside Kothar', () => {
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
     const fake = fakeRun({
       'git symbolic-ref --quiet --short HEAD': 'feat/totals',
-      'git status --porcelain': '',
-      'gh pr view feat/totals --json number,state': '{"number":9,"state":"MERGED"}',
+      'git status --porcelain -z --ignored=matching': '',
+      ...tips('feat/totals', X),
       'git branch -d feat/totals': '',
     })
-    const removed = await cleanupSubagentCopies(fake.run, { workerCheckouts: [copy('review', dir), copy('working', dir)] })
+    const removed = await cleanupSubagentCopies(fake.run, { workerCheckouts: [copy('review', dir), copy('working', dir)] }, () => true, known('MERGED', 9))
     expect(removed).toEqual([{ path: dir, worker: 'w1', name: 'You are TOTALS.', branch: 'feat/totals', reason: 'its pull request #9 was merged' }])
     expect(fake.calls.filter((c) => /worktree remove|branch -[dD]/.test(c))).toEqual([`/repo: git worktree remove ${dir}`, '/repo: git branch -d feat/totals'])
   })
@@ -370,17 +403,17 @@ describe('subagents’ copies merged outside Kothar', () => {
   it('keeps a copy still working, with changes, not merged, gone, or once a chat starts', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'kothar-copy-')))
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
-    const merged = { 'git symbolic-ref --quiet --short HEAD': 'feat/t', 'gh pr view feat/t --json number,state': '{"number":9,"state":"MERGED"}' }
-    const none = async (answers: Record<string, Answer>, copies = [copy('kept', dir)], idle = () => true) => {
+    const merged = { 'git symbolic-ref --quiet --short HEAD': 'feat/t', ...tips('feat/t', X) }
+    const none = async (answers: Record<string, Answer>, copies = [copy('kept', dir)], idle = () => true, pr = known('MERGED', 9)) => {
       const fake = fakeRun(answers)
-      expect(await cleanupSubagentCopies(fake.run, { workerCheckouts: copies }, idle)).toEqual([])
+      expect(await cleanupSubagentCopies(fake.run, { workerCheckouts: copies }, idle, pr)).toEqual([])
       expect(fake.calls.filter((c) => /worktree remove|branch -[dD]/.test(c))).toEqual([])
     }
-    await none({ ...merged, 'git status --porcelain': '' }, [copy('working', dir)])
-    await none({ ...merged, 'git status --porcelain': '?? new.txt' })
-    await none({ 'git symbolic-ref --quiet --short HEAD': 'feat/t', 'git status --porcelain': '', 'gh pr view feat/t --json number,state': '{"number":9,"state":"OPEN"}' })
-    await none({ ...merged, 'git status --porcelain': '' }, [copy('kept', join(dir, 'missing'))])
-    await none({ ...merged, 'git status --porcelain': '' }, [copy('kept', dir)], () => false)
+    await none({ ...merged, 'git status --porcelain -z --ignored=matching': '' }, [copy('working', dir)])
+    await none({ ...merged, 'git status --porcelain -z --ignored=matching': '?? new.txt' })
+    await none({ 'git symbolic-ref --quiet --short HEAD': 'feat/t', 'git status --porcelain -z --ignored=matching': '' }, [copy('kept', dir)], () => true, known('OPEN', 9))
+    await none({ ...merged, 'git status --porcelain -z --ignored=matching': '' }, [copy('kept', join(dir, 'missing'))])
+    await none({ ...merged, 'git status --porcelain -z --ignored=matching': '' }, [copy('kept', dir)], () => false)
   })
 
   it('says git kept the branch when -d refuses it, as after a squash merge', async () => {
@@ -388,9 +421,9 @@ describe('subagents’ copies merged outside Kothar', () => {
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
     const fake = fakeRun({
       'git symbolic-ref --quiet --short HEAD': 'feat/t',
-      'git status --porcelain': '',
-      'gh pr view feat/t --json number,state': '{"number":9,"state":"MERGED"}',
+      'git status --porcelain -z --ignored=matching': '',
+      ...tips('feat/t', X),
     })
-    expect(await cleanupSubagentCopies(fake.run, { workerCheckouts: [copy('review', dir)] })).toEqual([expect.objectContaining({ branch: 'feat/t', branchKept: true })])
+    expect(await cleanupSubagentCopies(fake.run, { workerCheckouts: [copy('review', dir)] }, () => true, known('MERGED', 9))).toEqual([expect.objectContaining({ branch: 'feat/t', branchKept: true })])
   })
 })

@@ -94,7 +94,7 @@ describe('the message', () => {
         '```',
         'Name these',
         '',
-        '## Subagent "Fix login"\'s app worktree on branch kothar-worker/w1, at /work/workers/w1/app. Make these changes there, on that branch, not in the space\'s own checkout.',
+        '## Subagent "Fix login"\'s app worktree on branch kothar-worker/w1, at /work/workers/w1/app. Make these changes there, on that branch, not in the space\'s own worktree.',
         '',
         '3. a.txt, line 2 (uncommitted change):',
         '```diff',

@@ -1,9 +1,9 @@
 {
   "id": "git",
   "name": "Git",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": "Kothar",
-  "description": "See each git folder's branch, changes and pull request, and review changes like a pull request.",
+  "description": "Look at the changes in your worktrees and pull requests, and comment on lines for the agent.",
   "api": 1,
   "uses": ["chatFiles","events","files","panels","readChats","run","sendMessages","settings"]
 }

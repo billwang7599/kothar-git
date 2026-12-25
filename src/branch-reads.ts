@@ -29,6 +29,8 @@ async function git(run: Run, cwd: string, args: string[]) {
 
 // What a branch is counted from: the tip of the branch below it, else the default branch (origin's when there is one).
 export function belowOf(stacks: RepoStacks, branch: Branch): string | undefined {
+  // A branch on an older version of its parent is counted from that version, so the parent's old commits aren't its own.
+  if (branch.from) return branch.from
   const parent = branch.parent ? stacks.byName.get(branch.parent) : undefined
   return parent?.tip ?? stacks.base
 }
@@ -137,21 +139,22 @@ export function createBranchReads() {
     return unkeepOnError(diffs, key, git(run, repo, ['diff', `-U${CONTEXT}`, '--find-renames', `${below}...${tip}`, '--', ...paths]), below)
   }
 
-  // Every file's diff on the branch at once, cut by file: the Files view shows them all in one scroll.
-  const diffs_ = (run: Run, repo: string, below: string, tip: string): Promise<BranchDiffs> => {
-    const key = `${repo}\n${below}\n${tip}`
+  // Every file's diff on the branch at once, cut by file: the Files view shows them all in one scroll. whitespace: leave
+  // out lines whose only change is whitespace, as git diff -w does.
+  const diffs_ = (run: Run, repo: string, below: string, tip: string, whitespace = false): Promise<BranchDiffs> => {
+    const key = `${repo}\n${below}\n${tip}${whitespace ? '\n-w' : ''}`
     const found = wholes.get(key)
     if (found) return found
-    const read = git(run, repo, ['-c', 'core.quotePath=false', 'diff', `-U${CONTEXT}`, '--find-renames', `${below}...${tip}`, '--']).then(splitDiff)
+    const read = git(run, repo, ['-c', 'core.quotePath=false', 'diff', `-U${CONTEXT}`, ...(whitespace ? ['-w'] : []), '--find-renames', `${below}...${tip}`, '--']).then(splitDiff)
     return unkeepOnError(wholes, key, read, below)
   }
 
   // One commit's own diff. A commit never changes, so it's kept.
-  const commit = (run: Run, repo: string, sha: string): Promise<string> => {
-    const key = `${repo}\n${sha}`
+  const commit = (run: Run, repo: string, sha: string, whitespace = false): Promise<string> => {
+    const key = `${repo}\n${sha}${whitespace ? '\n-w' : ''}`
     const found = diffs.get(key)
     if (found) return found
-    const read = git(run, repo, ['show', '--format=', `-U${CONTEXT}`, '--find-renames', sha, '--'])
+    const read = git(run, repo, ['show', '--format=', `-U${CONTEXT}`, ...(whitespace ? ['-w'] : []), '--find-renames', sha, '--'])
     read.catch(() => diffs.get(key) === read && diffs.delete(key))
     return keep(diffs, key, read)
   }

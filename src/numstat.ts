@@ -16,6 +16,12 @@ export type FileChange = {
   whitespace?: boolean
   // Marked viewed, and unchanged since.
   viewed?: boolean
+  // Marked viewed once, and changed since: the blob it was read at, so the review can show only what's new.
+  readAt?: string
+  // Unmerged in a stopped merge, rebase, cherry-pick or revert.
+  conflict?: boolean
+  // An uncommitted file's size and time on disk when the review read it, so Stage and Commit can tell if it changed since.
+  seen?: string
 }
 
 const counted = (path: string, added: string, removed: string): FileChange =>

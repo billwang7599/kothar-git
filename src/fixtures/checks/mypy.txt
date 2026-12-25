@@ -1,7 +1,0 @@
-Downloading ast-serialize (1.2MiB)
-Downloading mypy (13.6MiB)
- Downloaded ast-serialize
- Downloaded mypy
-Installed 6 packages in 41ms
-app.py:8:17: error: Argument 2 to "add" has incompatible type "str"; expected "int"  [arg-type]
-app.py:9:7: error: Name "undefined_name" is not defined  [name-defined]

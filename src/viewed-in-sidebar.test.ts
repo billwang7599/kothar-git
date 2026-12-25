@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import type { ChatDetail, ExtensionContext, ExtensionHost, ExtensionListItem, ExtensionStorage, ExtensionView } from '@kothar/extension-api'
 import { sandboxingMachine } from '@kothar/core/test-machine'
@@ -67,68 +67,59 @@ const views = (view: ExtensionView): ExtensionView[] => [
 ]
 const textsOf = (view: ExtensionView) => views(view).flatMap((v) => (v.type === 'text' ? [v.text] : []))
 
-// The tab lists checkouts, not files: the Viewed ticks live in the pop-out's file rows, and the tab's checkout row counts
-// them.
-// The tab's status line for the one checkout, which counts the files read once there are some.
-const tabRow = async (draw: (id?: string) => Promise<ExtensionView>) =>
-  views(await draw(PANEL)).find((v): v is Extract<ExtensionView, { type: 'text' }> => v.type === 'text' && v.text.includes('changed'))!
-const viewedBadge = (line: { text: string }) => line.text.match(/(\d+ of \d+ read)$/)?.[1]
-
-// A file's section in the pop-out's Files, and its Read tick on its header.
+// A file's section in the review, and its Read tick on its header.
 const section = (view: ExtensionView, path: string) => views(view).find((v): v is Extract<ExtensionView, { type: 'section' }> => v.type === 'section' && v.title === path)!
-const tick = (view: ExtensionView, path: string) => section(view, path).buttons![0] as Extract<ExtensionView, { type: 'button' }>
-const files = async (draw: (id?: string) => Promise<ExtensionView>, act: (a: ExtensionListItem['action'], id?: string) => void | Promise<void>) => {
-  await draw(REVIEW)
-  await act({ name: 'stack-tab', value: 'files' }, REVIEW)
+const tick = (view: ExtensionView, path: string) => section(view, path).buttons!.at(-1) as Extract<ExtensionView, { type: 'button' }>
+const review = async (draw: (id?: string) => Promise<ExtensionView>, act: (a: ExtensionListItem['action'], id?: string) => void | Promise<void>, dir: string) => {
+  await act({ name: 'open', value: { kind: 'worktree', path: dir } })
   return draw(REVIEW)
 }
 
-it("gives every file of the pop-out's Files a Read tick that marks it and folds it, counted in the tab's status line", async () => {
+it('gives every file of the review a Read tick that marks it and folds it, counted beside the files', async () => {
   const dir = repo()
   const { draw, act } = setup(dir)
-  let view = await files(draw, act)
+  let view = await review(draw, act, dir)
   for (const file of ['cart.ts', 'money.ts', 'refund.ts']) {
     expect(tick(view, file)).toMatchObject({ label: 'Mark as read', icon: 'check', pressed: false })
     expect(section(view, file).open).toBe(true)
   }
-  expect(viewedBadge(await tabRow(draw))).toBeUndefined()
+  expect(textsOf(view)).toContain('3 files · 0 read')
   await act(tick(view, 'cart.ts').action, REVIEW)
   view = await draw(REVIEW)
-  expect(tick(view, 'cart.ts')).toMatchObject({ label: 'Mark as unread', icon: 'check', pressed: true })
+  expect(tick(view, 'cart.ts')).toMatchObject({ label: 'Read', icon: 'check', pressed: true })
   // Read, it folds away.
   expect(section(view, 'cart.ts').open).toBe(false)
   expect(tick(view, 'money.ts').label).toBe('Mark as read')
-  expect(textsOf(view)).toContain('1 of 3 read')
-  expect(viewedBadge(await tabRow(draw))).toBe('1 of 3 read')
+  expect(textsOf(view)).toContain('3 files · 1 read')
   await act(tick(view, 'cart.ts').action, REVIEW)
   view = await draw(REVIEW)
   expect(tick(view, 'cart.ts').label).toBe('Mark as read')
   expect(section(view, 'cart.ts').open).toBe(true)
-  expect(textsOf(view)).toContain('0 of 3 read')
+  expect(textsOf(view)).toContain('3 files · 0 read')
 })
 
-it('clears the mark when the file changes again', async () => {
+it('clears the mark when the file changes again, and says it changed since it was read', async () => {
   const dir = repo()
   const { draw, act } = setup(dir)
-  let view = await files(draw, act)
+  let view = await review(draw, act, dir)
   await act(tick(view, 'refund.ts').action, REVIEW)
   await act(tick(view, 'money.ts').action, REVIEW)
-  expect(viewedBadge(await tabRow(draw))).toBe('2 of 3 read')
+  expect(textsOf(await draw(REVIEW))).toContain('3 files · 2 read')
   writeFileSync(join(dir, 'refund.ts'), 'export const c = 2\n')
   await act({ name: 'refresh' })
   view = await draw(REVIEW)
   expect(tick(view, 'refund.ts').label).toBe('Mark as read')
-  expect(tick(view, 'money.ts').label).toBe('Mark as unread')
-  expect(viewedBadge(await tabRow(draw))).toBe('1 of 3 read')
+  expect(section(view, 'refund.ts').badges?.map((b) => b.text)).toContain('changed since you read it')
+  expect(tick(view, 'money.ts').label).toBe('Read')
+  expect(textsOf(view)).toContain('3 files · 1 read')
 })
 
-it('lists no files and no Read buttons in the tab: those are in the pop-out its card opens', async () => {
+it('lists no files and no Read buttons in the tab: one row for the worktree opens them in the review', async () => {
   const dir = repo()
   const { draw } = setup(dir)
   const tab = await draw(PANEL)
-  const sections = views(tab).filter((v) => v.type === 'section')
-  expect(sections.map((v) => (v.type === 'section' ? v.title : ''))).toEqual([basename(dir)])
-  expect(sections[0]).toMatchObject({ popup: REVIEW, action: { name: 'popout' } })
-  expect(views(tab).flatMap((v) => (v.type === 'list' ? v.items : []))).toEqual([])
+  const items = views(tab).flatMap((v) => (v.type === 'list' ? v.items : []))
+  expect(items.map((i) => i.label)).toEqual(['This space’s worktree'])
+  expect(items[0]).toMatchObject({ popup: REVIEW, action: { name: 'open', value: { kind: 'worktree', path: dir } } })
   expect(views(tab).some((v) => v.type === 'button' && /viewed|read/i.test(v.label))).toBe(false)
 })

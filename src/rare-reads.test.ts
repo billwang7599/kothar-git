@@ -56,7 +56,7 @@ describe('the reads that rarely change', () => {
     const second = await repoState(run, { folder: dir, path: dir }, undefined, { rare })
     expect(rareCalls(calls)).toEqual([])
     // What changes often is still read: the new line shows.
-    expect(second.uncommitted).toEqual([{ path: 'a.txt', added: 1, removed: 0 }])
+    expect(second.uncommitted).toEqual([{ path: 'a.txt', added: 1, removed: 0, seen: expect.any(String) }])
     expect(second.base).toBe(first.base)
     expect(second.remote).toBe(first.remote)
   })
@@ -87,11 +87,11 @@ describe('the reads that rarely change', () => {
     const { run } = counting()
     const rare: RareCache = new Map()
     writeFileSync(join(dir, 'a.txt'), 'one\n')
-    expect((await repoState(run, { folder: dir, path: dir }, undefined, { rare })).uncommitted).toEqual([{ path: 'a.txt', untracked: true }])
+    expect((await repoState(run, { folder: dir, path: dir }, undefined, { rare })).uncommitted).toEqual([{ path: 'a.txt', untracked: true, seen: expect.any(String) }])
     sh(dir, 'add', '.')
     sh(dir, 'commit', '-q', '-m', 'first')
     writeFileSync(join(dir, 'a.txt'), 'one\ntwo\n')
-    expect((await repoState(run, { folder: dir, path: dir }, undefined, { rare })).uncommitted).toEqual([{ path: 'a.txt', added: 1, removed: 0 }])
+    expect((await repoState(run, { folder: dir, path: dir }, undefined, { rare })).uncommitted).toEqual([{ path: 'a.txt', added: 1, removed: 0, seen: expect.any(String) }])
   })
 
   it('find a worktree’s own HEAD and the refs it shares', () => {
