@@ -26,6 +26,9 @@ type Run = ExtensionHost['run']
 // most DIFF_MAX_LINES before its own Show more.
 export const LINE_BUDGET = 6000
 const DIFF_MAX_LINES = 800
+// New files' diffs kept, the latest asked for, and how long each may be.
+const NEW_DIFFS_MAX = 1000
+const NEW_DIFF_CHARS = 200_000
 
 // A file's place in the review: its group (a worktree's uncommitted or committed change; a branch's are committed)
 // and its path. Its section, fold and Read tick are keyed by it.
@@ -72,8 +75,8 @@ type Model = {
 }
 
 // What a chat's review has open: the item, Changes or Commits, the commit picked, the user's folds, the file to
-// scroll to, and the files changed since read that the user asked to see whole.
-type Open = { ref: ItemRef; view: 'changes' | 'commits'; commit?: string; folds: Map<string, boolean>; goTo?: { file: string; key: string }; whole: Set<string> }
+// scroll to, the files changed since read that the user asked to see whole, and how many times Show more was pressed.
+type Open = { ref: ItemRef; view: 'changes' | 'commits'; commit?: string; folds: Map<string, boolean>; goTo?: { file: string; key: string }; whole: Set<string>; pages: number }
 
 // A diff the review drew, by a fingerprint of what it was about and its exact text: a comment written on it lands on
 // the lines the user saw, even if the files changed since.
@@ -193,6 +196,18 @@ export function createViewerReview(deps: ReviewDeps) {
     for (const id of idle) shown.set(id, { open: newest(shown.get(id)!.open, OLDER_MAX), older: new Map() })
   }
 
+  // A new file's diff takes a git process of its own: kept until the file's size or time changes, so a redraw of a
+  // review with hundreds of new files starts none.
+  const newFileDiffs = new Map<string, string>()
+  const newFileDiff = async (run: Run, state: RepoState, file: FileChange, whitespace: boolean) => {
+    const key = `${state.target.path}\n${file.path}\n${file.seen}\n${whitespace}`
+    const text = newFileDiffs.get(key) ?? (await diffOf(run, state, 'uncommitted', file.path, whitespace))
+    newFileDiffs.delete(key)
+    if (text.length <= NEW_DIFF_CHARS) newFileDiffs.set(key, text)
+    if (newFileDiffs.size > NEW_DIFFS_MAX) newFileDiffs.delete(newFileDiffs.keys().next().value!)
+    return text
+  }
+
   // Every listed file's diff of a worktree, by file key: its committed work from where it starts (kept, as commits
   // never change), and what isn't committed yet against HEAD, new files included.
   const worktreeDiffs = async (run: Run, state: RepoState, rows: FileRow[], whitespace: boolean) => {
@@ -217,7 +232,7 @@ export function createViewerReview(deps: ReviewDeps) {
         rows
           .filter((r) => r.file.untracked)
           .map(async (r) => {
-            const text = await diffOf(run, state, 'uncommitted', r.file.path, whitespace).catch(() => undefined)
+            const text = await newFileDiff(run, state, r.file, whitespace).catch(() => undefined)
             if (text) diffs.set(r.key, text)
           }),
       )
@@ -259,10 +274,12 @@ export function createViewerReview(deps: ReviewDeps) {
     if (!state) return { type: 'empty', title: 'This worktree is gone', text: 'It was removed since. The Git tab shows what’s there now.' }
     const { target } = state
     const whitespace = deps.hidesWhitespace(host, chat.id)
-    const rows: FileRow[] = [
-      ...state.uncommitted.slice(0, FILES_MAX).map((file) => ({ group: 'uncommitted' as const, file })),
-      ...state.committed.slice(0, FILES_MAX).map((file) => ({ group: 'committed' as const, file })),
-    ]
+    // The first files of each group, and past them the one asked for and any with a comment waiting.
+    const limit = FILES_MAX * (1 + open.pages)
+    const wanted = new Set(commentsOn(waiting(host, chat.id), ref).map((c) => fileKeyOf(c.group, c.file)))
+    if (open.goTo) wanted.add(open.goTo.file)
+    const listed = (group: Group) => state[group].filter((f, i) => i < limit || wanted.has(fileKeyOf(group, f.path))).map((file) => ({ group, file }))
+    const rows: FileRow[] = [...listed('uncommitted'), ...listed('committed')]
       .sort((a, b) => a.file.path.localeCompare(b.file.path) || (a.group === 'uncommitted' ? -1 : 1))
       .map(({ group, file }) => ({ key: fileKeyOf(group, file.path), group, file, read: !!file.viewed, ...(file.readAt && { readAt: file.readAt }), loose: group === 'uncommitted' && state.committed.length > 0 }))
     const own = state.forkPoint && state.head && state.committed.length ? await branchReads.reads(host.run, ref.path, state.forkPoint, state.head).catch(() => undefined) : undefined
@@ -306,7 +323,7 @@ export function createViewerReview(deps: ReviewDeps) {
       ...(state.branch && state.branch !== 'HEAD' && { branch: state.branch }),
       notices: [...(state.error ? [{ type: 'notice' as const, tone: 'error' as const, text: state.error }] : []), ...stopped],
       rows,
-      more: Math.max(0, state.uncommitted.length - FILES_MAX) + Math.max(0, state.committed.length - FILES_MAX),
+      more: state.uncommitted.length + state.committed.length - rows.length,
       diffs,
       since,
       lost,
@@ -616,9 +633,11 @@ export function createViewerReview(deps: ReviewDeps) {
       children: [
         ...undoNotice(host, chatId),
         ...comments,
-        { type: 'row', justify: 'between', children: [{ type: 'text', text: m.rows.length ? `${plural(m.rows.length, 'file')} · ${read} read` : 'No files changed', tone: 'muted', small: true }, menu] },
+        { type: 'row', justify: 'between', children: [{ type: 'text', text: m.rows.length ? `${plural(m.rows.length + m.more, 'file')} · ${read} read` : 'No files changed', tone: 'muted', small: true }, menu] },
         ...(files.length ? [{ type: 'list' as const, label: 'Files changed', items: files }] : []),
-        ...(m.more ? [{ type: 'text' as const, text: `and ${plural(m.more, 'more file')} not listed`, tone: 'muted' as const, small: true }] : []),
+        ...(m.more
+          ? [{ type: 'row' as const, justify: 'start' as const, children: [{ type: 'button' as const, label: `Show ${Math.min(FILES_MAX, m.more)} more of ${m.more}`, variant: 'ghost' as const, action: { name: 'more-files' } }] }]
+          : []),
       ],
     }
   }
@@ -660,7 +679,7 @@ export function createViewerReview(deps: ReviewDeps) {
     ]
     const commits = m.commits.length + m.moreCommits
     const tabs: ExtensionView[] = commits
-      ? [{ type: 'segmented', label: 'Show', value: open.view, action: 'view', options: [{ value: 'changes', label: `All changes · ${plural(m.rows.length, 'file')}` }, { value: 'commits', label: `By commit · ${commits}` }] }]
+      ? [{ type: 'segmented', label: 'Show', value: open.view, action: 'view', options: [{ value: 'changes', label: `All changes · ${plural(m.rows.length + m.more, 'file')}` }, { value: 'commits', label: `By commit · ${commits}` }] }]
       : []
     let body: ExtensionView[]
     const drawing = new Map<string, Shown>()
@@ -675,7 +694,7 @@ export function createViewerReview(deps: ReviewDeps) {
           type: 'row',
           justify: 'between',
           children: [
-            { type: 'text', text: `${m.rows.filter((r) => r.read).length} of ${plural(m.rows.length, 'file')} read`, tone: 'muted', small: true },
+            { type: 'text', text: `${m.rows.filter((r) => r.read).length} of ${plural(m.rows.length + m.more, 'file')} read`, tone: 'muted', small: true },
             { type: 'button', label: anyOpen ? 'Collapse all' : 'Expand all', icon: anyOpen ? 'collapse' : 'expand', variant: 'ghost', action: { name: 'fold-all', value: anyOpen } },
           ],
         },
@@ -690,7 +709,7 @@ export function createViewerReview(deps: ReviewDeps) {
   const openItem = (chatId: string, ref: ItemRef, file?: string) => {
     const was = opened.get(chatId)
     const same = sameRef(was?.ref, ref)
-    const next: Open = same && was ? { ...was, view: file ? 'changes' : was.view } : { ref, view: 'changes', folds: new Map(), whole: new Set() }
+    const next: Open = same && was ? { ...was, view: file ? 'changes' : was.view } : { ref, view: 'changes', folds: new Map(), whole: new Set(), pages: 0 }
     linked.delete(chatId)
     if (file) {
       next.goTo = { file, key: `${file}\n${++goTos}` }
@@ -873,6 +892,10 @@ export function createViewerReview(deps: ReviewDeps) {
     }
     if (name === 'commit' && typeof action.value === 'string') {
       open.commit = action.value
+      return redraw()
+    }
+    if (name === 'more-files') {
+      open.pages++
       return redraw()
     }
     if (name === 'fold') {

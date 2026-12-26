@@ -14,7 +14,8 @@ import { refSha, repoSignature as repoSignatureOf } from './ref-files.ts'
 import { stoppedOf, type Stopped } from './stopped.ts'
 
 const GIT_TIMEOUT_MS = 30_000
-// A group lists at most this many files; a build folder an agent forgot to ignore can hold thousands.
+// A review lists this many files of a group at first, and as many again with each Show more; a build folder an agent
+// forgot to ignore can hold thousands.
 export const FILES_MAX = 200
 
 
