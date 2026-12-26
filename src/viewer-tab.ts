@@ -7,8 +7,9 @@ import { basename } from 'node:path'
 import type { ExtensionListItem, ExtensionView } from '@kothar/extension-api'
 import type { BranchPr } from './gh-extras.ts'
 import type { RepoState, Target } from './repo-state.ts'
-import type { ReviewComment } from './review.ts'
+import { lineLabel, type ReviewComment } from './review.ts'
 import type { Branch, RepoStacks } from './stacks.ts'
+import type { Waiting } from './waiting.ts'
 
 export const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : /(s|sh|ch|x)$/.test(one) ? 'es' : 's'}`
 
@@ -30,8 +31,18 @@ export const sameRef = (a: ItemRef | undefined, b: ItemRef | undefined) =>
   !!a && !!b && (a.kind === 'worktree' ? b.kind === 'worktree' && a.path === b.path : b.kind === 'branch' && a.repo === b.repo && a.branch === b.branch)
 
 // The comments an item has waiting: a worktree's are on its path with no branch, a branch's name it.
-export const commentsOn = (comments: ReviewComment[], ref: ItemRef) =>
+export const commentsOn = <C extends ReviewComment>(comments: C[], ref: ItemRef) =>
   comments.filter((c) => (ref.kind === 'worktree' ? c.path === ref.path && c.branch === undefined : c.path === ref.repo && c.branch === ref.branch))
+
+// A waiting comment as a row of its own, with Delete.
+export const DELETE_LISTED = 'delete-comment'
+export const commentRow = (c: ReviewComment, description: string): ExtensionListItem => ({
+  key: c.id,
+  label: c.text,
+  wrap: true,
+  description,
+  button: { label: 'Delete', hint: 'Delete this comment', action: { name: DELETE_LISTED, value: c.id } },
+})
 
 // "5 min ago", "3 h ago", "yesterday", "4 days ago", from a time in ms.
 export function ago(at: number, now: number): string {
@@ -93,7 +104,7 @@ export type TabInput = {
   // Subagent worktrees not read yet (a busy space reads them a few at a time).
   unread: number
   repos: RepoPart[]
-  comments: ReviewComment[]
+  comments: Waiting[]
   now: number
   fetchedAt?: number
   query?: string
@@ -236,6 +247,24 @@ function shownRows(rows: Row[], key: string, input: TabInput): ExtensionView[] {
   ]
 }
 
+// Comments with no row in the tab to open them from (their worktree or branch is gone, or has nothing to list now): each
+// on its own row, so every comment the Send button counts can be read and deleted. One whose changes can still be
+// opened opens them.
+function elsewhereRows(input: TabInput, listed: Row[], popup: string): ExtensionListItem[] {
+  const refs = listed.map((r) => refOf(r.item.action?.value)).filter((r) => r !== undefined)
+  return input.comments
+    .filter((c) => !refs.some((ref) => commentsOn([c], ref).length))
+    .map((c) => {
+      const stacks = input.repos.find((r) => r.path === c.path)?.stacks
+      const branchGone = c.branch !== undefined && !c.gone && !!stacks && !stacks.byName.has(c.branch)
+      const ref: ItemRef = c.branch === undefined ? { kind: 'worktree', path: c.path } : { kind: 'branch', repo: c.path, branch: c.branch }
+      return {
+        ...commentRow(c, `${lineLabel(c)} · ${branchGone ? `Its branch, ${c.branch}, is gone` : c.where}`),
+        ...(!c.gone && !branchGone && { action: { name: OPEN_ACTION, value: ref }, popup }),
+      }
+    })
+}
+
 const count = (n: number) => [{ text: String(n), tone: 'faint' as const }]
 
 export function tabView(input: TabInput, popup: string): ExtensionView[] {
@@ -250,6 +279,21 @@ export function tabView(input: TabInput, popup: string): ExtensionView[] {
   if (total > SEARCH_OVER || searching)
     parts.push({ type: 'search', key: 'git-tab', value: input.query ?? '', placeholder: 'Search titles, #numbers, branches', label: 'Search the Git tab', action: 'search' })
   if (input.sent) parts.push({ type: 'notice', tone: 'info', text: `Sent ${plural(input.sent.count, 'comment')} to the agent ${ago(input.sent.at, input.now)}. Its reply is in the chat.` })
+
+  const elsewhere = searching ? [] : elsewhereRows(input, [...worktrees, ...prs, ...local], popup)
+  if (elsewhere.length)
+    parts.push({
+      type: 'section',
+      title: 'Other comments waiting',
+      key: 'comments',
+      fold: 'fold',
+      open: folded('comments', true),
+      badges: count(elsewhere.length),
+      children: [
+        { type: 'text', text: 'Written on changes that aren’t in the lists below. Send gives them to the agent with the rest.', tone: 'muted', small: true },
+        { type: 'list', label: 'Other comments waiting', items: elsewhere },
+      ],
+    })
 
   // Changes being made now.
   const unread: ExtensionView[] = input.unread

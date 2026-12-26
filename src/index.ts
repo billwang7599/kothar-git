@@ -510,6 +510,8 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     forget: (host, chatId) => forget(host, chatId),
     now,
   })
+  // The tab is for spaces with a repo, and stays while comments are waiting there, so they can be sent or deleted.
+  const hasTab = (host: ExtensionHost, chat: ChatDetail) => chat.keepsContext && (targetsOf(host, chat.id).length > 0 || review.waiting(host, chat.id).length > 0)
   // Per chat, what its tab has typed in its search box, how many more pages each part shows, and its folds.
   const tabs = new Map<string, { query?: string; more: Record<string, number>; folds: Record<string, boolean> }>()
   const tabOf = (chatId: string) => {
@@ -577,7 +579,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         id: PANEL,
         title: 'Git',
         icon: 'diff',
-        shown: (chat, { host }) => chat.keepsContext && targetsOf(host, chat.id).length > 0,
+        shown: (chat, { host }) => hasTab(host, chat),
         async render(chat, context) {
           const host = gated(context.host, 'soon')
           const { states } = await panelState(host, chat, PANEL, undefined, false)
@@ -615,6 +617,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
             ],
             children: [
               ...fetchNotice(remote.errorOf(chat.id)),
+              ...review.undoNotice(host, chat.id),
               ...tabView(
                 {
                   worktrees,
@@ -671,7 +674,7 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
         title: 'Git',
         icon: 'diff',
         placement: 'popup',
-        shown: (chat, { host }) => chat.keepsContext && targetsOf(host, chat.id).length > 0,
+        shown: (chat, { host }) => hasTab(host, chat),
         render: (chat, { host }) => review.render(gated(host, 'now'), chat),
         async onAction(action, chat, given) {
           await review.onAction(action, chat, gated(given.host, 'now'))

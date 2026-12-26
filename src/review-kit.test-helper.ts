@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ChatDetail, ExtensionAction, ExtensionContext, ExtensionHost, ExtensionStorage, ExtensionView, SpaceDetail, WorkerCheckoutDetail } from '@kothar/extension-api'
 import { sandboxingMachine } from '@kothar/core/test-machine'
-import { createGitExtension, REVIEW } from './index.ts'
+import { createGitExtension, PANEL, REVIEW } from './index.ts'
 
 export const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' })
 
@@ -37,7 +37,7 @@ export function newRepo(cleanups: (() => void)[], options: { origin?: boolean } 
 }
 
 // The review pop-out on dir: the space's folder, or a subagent's worktree with worker.
-export function reviewOf(dir: string, options: { worker?: Partial<WorkerCheckoutDetail>; busy?: boolean } = {}) {
+export function reviewOf(dir: string, options: { worker?: Partial<WorkerCheckoutDetail>; busy?: boolean; space?: SpaceDetail } = {}) {
   const files = new Map<string, string>()
   const storage = {
     read: (name: string) => files.get(name),
@@ -46,9 +46,9 @@ export function reviewOf(dir: string, options: { worker?: Partial<WorkerCheckout
     remove: (name: string) => void files.delete(name),
     list: () => [...files.keys()],
   } as unknown as ExtensionStorage
-  const space: SpaceDetail = options.worker
+  const space: SpaceDetail = options.space ?? (options.worker
     ? { id: 's1', name: 'App', folders: [], checkouts: [], workerCheckouts: [{ folder: '/repo', path: dir, branch: 'main', from: 'main', worker: 'w1', name: 'FIX', state: 'review', ...options.worker }] }
-    : { id: 's1', name: 'App', folders: [{ path: dir, git: true }], checkouts: [], workerCheckouts: [] }
+    : { id: 's1', name: 'App', folders: [{ path: dir, git: true }], checkouts: [], workerCheckouts: [] })
   const chat = { id: 's1', keepsContext: true, status: options.busy ? 'running' : 'idle' } as unknown as ChatDetail
   const run: ExtensionHost['run'] = (command, args, opts) => sandboxingMachine.run(command, args, { ...opts, cwd: opts?.cwd ?? process.cwd() })
   const sent: [string, string][] = []
@@ -67,12 +67,15 @@ export function reviewOf(dir: string, options: { worker?: Partial<WorkerCheckout
   const context = { host, values: { cleanup: false } } as unknown as ExtensionContext
   const panel = extension.panels!.find((p) => p.id === REVIEW)!
   const draw = () => panel.render(chat, context) as Promise<ExtensionView>
+  const tab = extension.panels!.find((p) => p.id === PANEL)!
+  const drawTab = () => tab.render(chat, context) as Promise<ExtensionView>
+  const tabShows = () => tab.shown!(chat, context)
   const act = (name: string, value?: unknown) => panel.onAction!({ name, value } as ExtensionAction, chat, context)
   const open = async () => {
     await act('open', { kind: 'worktree', path: dir })
     return draw()
   }
-  return { sent, draw, act, open, storage: files }
+  return { sent, draw, drawTab, tabShows, act, open, storage: files, space, context, extension, chat }
 }
 
 export const views = (view: ExtensionView): ExtensionView[] => [

@@ -551,7 +551,8 @@ describe("subagents' own checkouts", () => {
 
 describe('folders that are not repos', () => {
   const spaceOf = (detail: Partial<SpaceDetail>) => {
-    const host = { space: () => ({ id: 's1', name: 'App', folders: [], checkouts: [], ...detail }) } as unknown as ExtensionHost
+    const chatStorage = () => ({ read: () => undefined })
+    const host = { chatStorage, space: () => ({ id: 's1', name: 'App', folders: [], checkouts: [], ...detail }) } as unknown as ExtensionHost
     const panel = createGitExtension().panels!.find((p) => p.id === 'changes')!
     const shown = () => panel.shown!({ id: 's1', keepsContext: true } as ChatDetail, { host } as unknown as ExtensionContext)
     return { targets: () => targetsOf(host, 's1').map((t) => t.path), shown }
@@ -718,6 +719,32 @@ describe('review comments', () => {
     const after = await t.panel(id, undefined, REVIEW)
     expect(buttonsIn(after)).not.toContain('Send 2 comments')
     expect(textOf(after).some((x) => /^Sent 2 comments to the agent .*Its reply is in the chat\.$/.test(x))).toBe(true)
+  })
+})
+
+describe('comments written before the chat has its own worktree', () => {
+  it('are still counted, shown and sent once the first message moves the chat there', async () => {
+    const dir = repo()
+    writeFileSync(join(dir, 'a.txt'), 'one\nTWO\n')
+    const t = await start((cwd) => writeFileSync(join(cwd, 'c.txt'), 'agent\n'))
+    const id = t.create('Repo', [dir])
+    await t.panel(id, { action: { name: 'open', value: { kind: 'worktree', path: dir } } })
+    const diff = diffIn(await t.panel(id, undefined, REVIEW), 'a.txt')!
+    const at = diff.text.split('\n').indexOf('+TWO')
+    await t.panel(id, { action: { name: diff.comment!, value: { start: at, end: at, text: 'Keep it lower case' } } }, REVIEW)
+    await t.send(id)
+    const own = t.chat(id).worktrees![dir]!.path
+    expect(own).not.toBe(dir)
+    expect(headerOf(await t.panel(id))?.[0]).toMatchObject({ label: 'Send 1 comment' })
+    // The review followed the chat into its worktree, and lists the comment there.
+    const review = await t.panel(id, undefined, REVIEW)
+    expect(checkoutsIn(review)).toContainEqual(expect.objectContaining({ label: 'Keep it lower case', description: expect.stringContaining('Written in your folder') }))
+    const messages = () => t.chat(id).entries.flatMap((e) => (e.type === 'user.message' ? [e.text] : []))
+    await t.panel(id, { action: { name: 'send' } }, REVIEW)
+    await until(() => messages().length === 2)
+    expect(messages()[1]).toContain('Keep it lower case')
+    expect(messages()[1]).toContain(`at ${own}. These were written on ${dir}, before this space had its own worktree`)
+    expect(existsSync(join(t.garage, 'chats', id, 'review-comments.json'))).toBe(false)
   })
 })
 

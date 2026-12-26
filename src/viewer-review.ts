@@ -17,7 +17,8 @@ import { diffOf, errorText, FILES_MAX, git, tryGit, type RepoState, type Target 
 import { anchorOf, commentIdAt, diffRows, lineLabel, loadComments, reviewMessage, saveComments, SENT_FILE, viewComments, type Group, type ReviewComment, type ReviewTarget } from './review.ts'
 import { stoppedNotice } from './stopped.ts'
 import type { Branch, RepoStacks } from './stacks.ts'
-import { ago, commentsOn, type ItemRef, plural, refOf, sameRef, worktreeSize, worktreeTitle } from './viewer-tab.ts'
+import { placeComments, repoNow, type Waiting } from './waiting.ts'
+import { ago, commentRow, commentsOn, DELETE_LISTED, type ItemRef, plural, refOf, sameRef, worktreeSize, worktreeTitle } from './viewer-tab.ts'
 
 type Run = ExtensionHost['run']
 
@@ -105,6 +106,9 @@ function loadJson(storage: ExtensionStorage, name: string): Record<string, strin
 const saveJson = (storage: ExtensionStorage, name: string, value: Record<string, string>) =>
   Object.keys(value).length ? storage.write(name, `${JSON.stringify(value, null, 2)}\n`) : storage.remove(name)
 
+// A waiting comment as a row of its own, where no diff shows it.
+const commentItem = (c: Waiting) => commentRow(c, c.gone || c.movedFrom ? `${lineLabel(c)} · ${c.where}` : lineLabel(c))
+
 const countsOf = (f: FileChange) => (f.binary ? 'binary' : f.untracked && f.added === undefined ? 'new' : f.whitespace ? 'whitespace only' : `+${f.added ?? 0} −${f.removed ?? 0}`)
 const fileLabel = (f: FileChange) => (f.from ? `${f.from} → ${f.path}` : f.path)
 
@@ -132,6 +136,8 @@ export function createViewerReview(deps: ReviewDeps) {
   const shown = new Map<string, Map<string, Shown>>()
   // Comments deleted lately, with where they stood, so Undo can put one back.
   const removed = new Map<string, { comment: ReviewComment; index: number }>()
+  // Per space, the comment last deleted from a list (not under its lines, where the window offers Undo itself).
+  const deleted = new Map<string, string>()
   // Per space, the last send, said in the tab and the review until the next comment.
   const sentAt = new Map<string, { count: number; at: number }>()
   // Per chat, a file a link opened that has no changes: shown as it is.
@@ -142,12 +148,25 @@ export function createViewerReview(deps: ReviewDeps) {
   let links = 0
 
   const spaceOf = (host: ExtensionHost, chatId: string) => host.space(chatId)?.id
-  // Comments waiting to be sent: those on the space's worktrees and repos (a removed worktree's stay out of the count).
-  const waiting = (host: ExtensionHost, chatId: string) => {
+  // Comments waiting to be sent: every one saved in the space, each where it belongs now (waiting.ts). A subagent with a
+  // worktree of its own has only that worktree's.
+  const waiting = (host: ExtensionHost, chatId: string): Waiting[] => {
+    const space = host.space(chatId)
     const storage = storageOf(host, chatId)
-    if (!storage) return []
-    const paths = new Set(deps.targets(host, chatId).map((t) => t.path))
-    return loadComments(storage).filter((c) => paths.has(c.path))
+    if (!space || !storage) return []
+    const saved = loadComments(storage)
+    if (!saved.length) return []
+    const targets = deps.targets(host, chatId)
+    const placed = placeComments(saved, targets, space)
+    const own = (space.workerCheckouts ?? []).some((w) => w.worker === chatId && targets.some((t) => t.path === w.path))
+    return own ? placed.filter((c) => targets.some((t) => t.path === c.path)) : placed
+  }
+  // "Comment deleted" with Undo, after one was deleted from a list.
+  const undoNotice = (host: ExtensionHost, chatId: string): ExtensionView[] => {
+    const space = spaceOf(host, chatId)
+    const gone = removed.get((space && deleted.get(space)) ?? '')
+    if (!gone) return []
+    return [{ type: 'notice', tone: 'info', text: 'Comment deleted.', buttons: [{ type: 'button', label: 'Undo', variant: 'normal', action: { name: 'comment', value: { id: gone.comment.id, text: gone.comment.text } } }] }]
   }
   const remember = (chatId: string, s: Shown) => {
     const fp = diffFingerprint(`${JSON.stringify(s.ref)}\n${s.group}\n${s.file}\n${s.commit ?? ''}\n${s.text}`)
@@ -448,20 +467,42 @@ export function createViewerReview(deps: ReviewDeps) {
     }
   }
 
-  // Comments whose lines aren't in the changes any more (the file went back, or the lines moved out): listed, so the
-  // count above never counts something the user can't see.
-  const orphans = (m: Model, comments: ReviewComment[]): ExtensionView[] => {
+  // Comments no diff here can show (the file went back, its commit was amended away, or its lines are hidden): listed,
+  // so the count beside the files never counts something the user can't see.
+  const orphans = (m: Model, comments: Waiting[]): ExtensionView[] => {
     const files = new Set(m.rows.map((r) => r.key))
-    const lost = comments.filter((c) => !c.commit && !files.has(fileKeyOf(c.group, c.file)))
+    const commits = new Set(m.commits.map((c) => c.sha))
+    const diffs = m.diffs && !('error' in m.diffs) ? m.diffs : undefined
+    const drawn = (key: string) => files.has(key) && (!diffs || !!diffs.get(key)?.includes('\n@@'))
+    const lost = comments.filter((c) => (c.commit ? !commits.has(c.commit) : !drawn(fileKeyOf(c.group, c.file))))
     if (!lost.length) return []
     return [
       { type: 'text', text: `${plural(lost.length, 'comment')} on lines no longer in these changes. They still go with the rest.`, tone: 'muted', small: true },
       {
         type: 'list',
         label: 'Comments on lines no longer shown',
-        items: lost.map((c) => ({ key: c.id, label: c.text, wrap: true, description: lineLabel(c), button: { label: 'Delete', action: { name: 'uncomment', value: c.id }, icon: 'trash' } })),
+        items: lost.map(commentItem),
       },
     ]
+  }
+
+  // What the review of a worktree or branch that's gone says, with the comments still waiting on it.
+  const goneView = (host: ExtensionHost, chatId: string, says: ExtensionView, ref: ItemRef): ExtensionView => {
+    const all = waiting(host, chatId)
+    const here = commentsOn(all, ref)
+    const undo = undoNotice(host, chatId)
+    if (!here.length) return undo.length ? { type: 'stack', gap: 'normal', children: [...undo, says] } : says
+    return {
+      type: 'stack',
+      gap: 'normal',
+      children: [
+        says,
+        ...undo,
+        { type: 'heading', text: `${plural(here.length, 'comment')} written here, still waiting` },
+        { type: 'list', label: 'Comments written here', items: here.map(commentItem) },
+        { type: 'row', justify: 'start', children: [{ type: 'button', label: `Send ${plural(all.length, 'comment')}`, variant: 'primary', action: { name: 'send' }, hint: 'In one message to the space’s agent' }] },
+      ],
+    }
   }
 
   const commitsBody = async (host: ExtensionHost, chatId: string, m: Model, open: Open, comments: ReviewComment[]): Promise<ExtensionView[]> => {
@@ -556,6 +597,7 @@ export function createViewerReview(deps: ReviewDeps) {
       type: 'stack',
       gap: 'normal',
       children: [
+        ...undoNotice(host, chatId),
         ...comments,
         { type: 'row', justify: 'between', children: [{ type: 'text', text: m.rows.length ? `${plural(m.rows.length, 'file')} · ${read} read` : 'No files changed', tone: 'muted', small: true }, menu] },
         ...(files.length ? [{ type: 'list' as const, label: 'Files changed', items: files }] : []),
@@ -573,9 +615,14 @@ export function createViewerReview(deps: ReviewDeps) {
       const targets = deps.targets(host, chat.id)
       const moved = !targets.some((t) => t.path === path) && targets.find((t) => t.folder === path && t.checkout)
       if (moved) open.ref = { kind: 'worktree', path: moved.path }
+    } else {
+      // A branch is read from the space's own copy of its repo, wherever that is now.
+      const space = host.space(chat.id)
+      const repo = space && repoNow(open.ref.repo, deps.targets(host, chat.id), space)
+      if (repo) open.ref = { ...open.ref, repo: repo.path }
     }
     const model = open.ref.kind === 'worktree' ? await worktreeModel(host, chat, open.ref, open) : await branchModel(host, chat, open.ref, open)
-    if (!('ref' in model)) return model
+    if (!('ref' in model)) return goneView(host, chat.id, model, open.ref)
     const m = model
     lastRows.set(chat.id, m.rows)
     const all = waiting(host, chat.id)
@@ -606,7 +653,6 @@ export function createViewerReview(deps: ReviewDeps) {
       const anyOpen = m.rows.some((r) => isOpen(r, open))
       const budget = { left: LINE_BUDGET }
       body = [
-        ...orphans(m, here),
         {
           type: 'row',
           justify: 'between',
@@ -618,7 +664,7 @@ export function createViewerReview(deps: ReviewDeps) {
         ...m.rows.map((r) => fileSection(chat.id, m, open, r, here, budget)),
       ]
     }
-    return { type: 'split', open: true, side: sideOf(host, chat.id, m, all, here), main: { type: 'stack', gap: 'normal', children: [...head, ...tabs, ...body] } }
+    return { type: 'split', open: true, side: sideOf(host, chat.id, m, all, here), main: { type: 'stack', gap: 'normal', children: [...head, ...tabs, ...orphans(m, here), ...body] } }
   }
 
   // Opens an item, on its changes, scrolled to a file if given.
@@ -642,15 +688,17 @@ export function createViewerReview(deps: ReviewDeps) {
     if (!space || !storage) return
     const sending = waiting(host, chatId)
     if (!sending.length) return
+    const ids = new Set(sending.map((c) => c.id))
+    const saved = loadComments(storage)
     const workers = space.workerCheckouts ?? []
     const targets: ReviewTarget[] = deps.targets(host, chatId).map((t) => {
       const worker = workers.find((w) => w.path === t.path)
       return { path: t.path, repo: basename(t.folder), ...(t.checkout?.branch && !worker && { branch: t.checkout.branch }), ...(worker && { worker: worker.name, branch: worker.branch }) }
     })
     host.send(space.id, reviewMessage(sending, targets))
-    storage.append(SENT_FILE, `${JSON.stringify({ at: host.now().toISOString(), comments: sending })}\n`)
-    const sent = new Set(sending.map((c) => c.id))
-    saveComments(storage, loadComments(storage).filter((c) => !sent.has(c.id)))
+    storage.append(SENT_FILE, `${JSON.stringify({ at: host.now().toISOString(), comments: saved.filter((c) => ids.has(c.id)) })}\n`)
+    saveComments(storage, saved.filter((c) => !ids.has(c.id)))
+    deleted.delete(space.id)
     sentAt.set(space.id, { count: sending.length, at: deps.now() })
     deps.redrawSpace(host, chatId)
   }
@@ -733,9 +781,11 @@ export function createViewerReview(deps: ReviewDeps) {
         if (!s) throw new Error('That diff isn’t open any more. Your comment wasn’t saved; open the file again and write it there.')
         const lines = anchorOf(diffRows(s.text), Number(value.start), Number(value.end))
         if (!lines) throw new Error('Those lines can’t take a comment')
+        const path = s.ref.kind === 'worktree' ? s.ref.path : s.ref.repo
+        const target = deps.targets(host, chat.id).find((t) => t.path === path)
         comments.push({
           id: commentIdAt(host.now()),
-          path: s.ref.kind === 'worktree' ? s.ref.path : s.ref.repo,
+          path,
           group: s.group,
           file: s.file,
           ...lines,
@@ -743,15 +793,18 @@ export function createViewerReview(deps: ReviewDeps) {
           at: host.now().toISOString(),
           ...(s.ref.kind === 'branch' && { branch: s.ref.branch, ...(s.tip && { tip: s.tip }) }),
           ...(s.commit && { commit: s.commit }),
+          ...(target && target.folder !== path && { folder: target.folder }),
+          ...(target?.label && { worker: target.label }),
         })
       }
       saveComments(storage, comments)
       const space = spaceOf(host, chat.id)
       if (space) sentAt.delete(space)
+      if (space) deleted.delete(space)
       deps.redrawSpace(host, chat.id)
       return
     }
-    if (name === 'uncomment') {
+    if (name === 'uncomment' || name === DELETE_LISTED) {
       if (!storage) return
       const comments = loadComments(storage)
       const index = comments.findIndex((c) => c.id === action.value)
@@ -759,6 +812,9 @@ export function createViewerReview(deps: ReviewDeps) {
       removed.set(comments[index]!.id, { comment: comments[index]!, index })
       if (removed.size > 20) removed.delete(removed.keys().next().value!)
       saveComments(storage, comments.filter((_, i) => i !== index))
+      const space = spaceOf(host, chat.id)
+      if (space && name === DELETE_LISTED) deleted.set(space, comments[index]!.id)
+      else if (space) deleted.delete(space)
       deps.redrawSpace(host, chat.id)
       return
     }
@@ -847,6 +903,7 @@ export function createViewerReview(deps: ReviewDeps) {
     onAction,
     sendAll,
     waiting,
+    undoNotice,
     sentOf: (host: ExtensionHost, chatId: string) => {
       const space = spaceOf(host, chatId)
       return space ? sentAt.get(space) : undefined
