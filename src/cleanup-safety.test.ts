@@ -2,12 +2,12 @@
 // branch, a branch that moves between the check and its delete stays, and a .env keeps its worktree. Real git, a local
 // bare origin, no network; the pull request is what the last Fetch would have kept.
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import type { ExtensionHost } from '@kothar/extension-api'
 import { sandboxingMachine } from '@kothar/core/test-machine'
-import { cleanupCheckout, cleanupStrayWorktrees, cleanupSubagentCopies, type KnownPr } from './cleanup.ts'
+import { cleanupCheckout, cleanupStrayWorktrees, cleanupSubagentCopies, filesOf, type KnownPr } from './cleanup.ts'
 import { sh, tempDir } from './review-kit.test-helper.ts'
 
 const cleanups: (() => void)[] = []
@@ -162,4 +162,21 @@ it('says which ignored files went with a removed worktree', async () => {
   writeFileSync(join(path, 'build', 'out.js'), 'x\n')
   const result = await cleanupCheckout(run, { folder, path, branch, from: 'main' }, workDir, () => true, known)
   expect(result).toEqual({ removed: true, branch, reason: 'its pull request #7 was merged', ignored: ['build/'] })
+})
+
+it("looks at a worktree's files without rewriting git's index, which would make a commit of the agent's fail meanwhile", async () => {
+  const dir = tempDir(cleanups, 'locks')
+  sh(dir, 'init', '-q', '-b', 'main')
+  writeFileSync(join(dir, 'a.txt'), 'one\n')
+  sh(dir, 'add', '.')
+  sh(dir, 'commit', '-q', '-m', 'first')
+  // The file's time moved, its words the same: a plain git status takes the lock to note it in the index.
+  utimesSync(join(dir, 'a.txt'), 1_000_000, 1_000_000)
+  const index = () => statSync(join(dir, '.git/index')).mtimeMs
+  const before = index()
+  const run: ExtensionHost['run'] = (command, args, options) => sandboxingMachine.run(command, args, { ...options, cwd: options?.cwd ?? dir })
+  expect(await filesOf(run, dir)).toMatchObject({ changed: false })
+  expect(index()).toBe(before)
+  sh(dir, 'status', '--porcelain')
+  expect(index()).not.toBe(before)
 })

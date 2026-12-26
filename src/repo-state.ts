@@ -76,9 +76,9 @@ export function seenOf(path: string, file: string): string {
 }
 
 // GIT_OPTIONAL_LOCKS=0: reading never rewrites the index (git diff and status refresh it when they may), which would
-// look like a change to the next read's fingerprint (ref-files.ts) and to anyone watching the repo. Locks a write needs
-// are still taken.
-const READ_ENV = { GIT_OPTIONAL_LOCKS: '0' }
+// look like a change to the next read's fingerprint (ref-files.ts) and to anyone watching the repo, and could make a
+// commit the agent starts at that moment fail ("index.lock: File exists"). Locks a write needs are still taken.
+export const READ_ENV = { GIT_OPTIONAL_LOCKS: '0' }
 
 export async function git(run: Run, cwd: string, args: string[], ok = [0]) {
   const result = await run('git', ['-C', cwd, ...args], { cwd, timeoutMs: GIT_TIMEOUT_MS, env: READ_ENV })
