@@ -115,8 +115,9 @@ describe('git processes in a space with many subagent worktrees', () => {
     const read = 1 + 3 + DETAILS_FIRST
     expect(t.statuses()).toHaveLength(read)
     expect(t.statuses()).toEqual(expect.arrayContaining([...workers.slice(0, 8), ...workers.slice(8, 8 + DETAILS_FIRST - 5)].map((w) => w.path)))
-    // Seven processes a worktree on a first read, and the repo's own few once; never more than a few at once.
-    expect(t.git.calls.length).toBeLessThanOrEqual(read * 7 + 3)
+    // Three processes a worktree on a first read (its status, where its work starts, what it changed), and the repo's own
+    // few once; never more than a few at once.
+    expect(t.git.calls.length).toBeLessThanOrEqual(read * 3 + 6)
     expect(t.git.peak()).toBeLessThanOrEqual(AT_ONCE)
     // Every worktree read has a row by its name; the rest are counted, one click from being read.
     for (const w of workers.slice(0, 3 + DETAILS_FIRST)) expect(view).toContain(`"label":"${w.name}"`)
@@ -135,7 +136,7 @@ describe('git processes in a space with many subagent worktrees', () => {
     expect(t.refreshed).toEqual(['sub0', 'space'])
     await t.render()
     expect(t.statuses()).toEqual([workers[0]!.path])
-    expect(t.git.calls.length).toBeLessThanOrEqual(4)
+    expect(t.git.calls.length).toBeLessThanOrEqual(2)
   })
 
   it("the space's own tool call reads only its own folder again", async () => {
@@ -273,6 +274,7 @@ describe('git status, read once', () => {
     const s = parseStatus(out)
     expect(s.head).toBe('1234567890123456789012345678901234567890')
     expect(s.branch).toBe('feat/x')
+    expect(s.upstream).toBe('origin/feat/x')
     expect(s.ab).toEqual({ ahead: 2, behind: 1 })
     expect([...s.staged].sort()).toEqual(['both.txt', 'new.txt', 'staged.txt'])
     expect([...s.unstaged].sort()).toEqual(['both.txt', 'changed file.txt', 'conflict.txt'])
@@ -284,6 +286,8 @@ describe('git status, read once', () => {
     const empty = parseStatus('# branch.oid (initial)\0# branch.head main\0')
     expect(empty.branch).toBe('main')
     expect(empty.head).toBeUndefined()
+    // An upstream deleted on the remote is named with no counts, and isn't one any more.
+    expect(parseStatus('# branch.oid abc\0# branch.head x\0# branch.upstream origin/x\0').upstream).toBeUndefined()
     expect(parseStatus('# branch.oid abc\0# branch.head (detached)\0').branch).toBe('HEAD')
   })
 })
