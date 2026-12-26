@@ -12,7 +12,8 @@ and comments: to commit, push, merge or clean up, ask the agent in the chat.
     #41 · 3 days ago"), marked when its checks fail. The heading counts pull requests only.
   - **Not on GitHub yet** (or **No pull request yet** when some are pushed): branches with no pull request, folded, with
     their own count.
-  - Long lists show a page at a time with **Show more**, and a search box finds titles, numbers and branch names.
+  - Long lists show a page at a time with **Show more**, and a search box finds titles, numbers and branch names. A
+    review of more than 200 files does too.
 - **One review for all of them:** a row opens straight on its files and diffs. The top says what it is, what it's
   compared with ("Compared with #41, the pull request below it in its stack. Only this pull request’s own changes
   show"), its size, and whether it's on GitHub or only on this computer. **By commit** shows the same changes a commit at a
@@ -20,8 +21,10 @@ and comments: to commit, push, merge or clean up, ask the agent in the chat.
 - **Comment on lines:** click a line in a diff (Shift-click a second for a range), type, save. Comments show under their
   lines, with Edit and Delete. Beside the files, **N comments waiting** and **Send** give every comment to the agent in
   one message; then it says they went. A comment is kept on the exact lines you saw, quoted, even if the file changed
-  while you typed. Unsent comments are kept on your computer, through closing the review,
-  switching items and a restart.
+  while you typed; if that line says something else later, the comment moves above the diff with the words it was
+  written on. Unsent comments are kept on your computer, through closing the review, switching items, a restart, the
+  space moving into its own worktree and a worktree being removed. Ones whose changes are gone are listed at the top of
+  the tab under **Other comments waiting**, and Send includes them.
 - **Only what's new since you read it:** **Mark as read** folds a file away; if it changes afterwards (say, the agent's
   fix), it opens again showing only that change, marked "changed since you read it", with the whole change one click
   away. This works for pull requests and branches too. **Hide whitespace-only changes** and next/previous file keys
