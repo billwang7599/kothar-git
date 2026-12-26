@@ -115,7 +115,7 @@ const saveJson = (storage: ExtensionStorage, name: string, value: Record<string,
 // A waiting comment as a row of its own, where no diff shows it.
 const commentItem = (c: Waiting) => commentRow(c, c.gone || c.movedFrom ? `${lineLabel(c)} · ${c.where}` : lineLabel(c))
 
-const countsOf = (f: FileChange) => (f.binary ? 'binary' : f.untracked && f.added === undefined ? 'new' : f.whitespace ? 'whitespace only' : `+${f.added ?? 0} −${f.removed ?? 0}`)
+const countsOf = (f: FileChange) => (f.binary ? (f.untracked ? 'new · binary' : 'binary') : f.untracked ? (f.added === undefined ? 'new' : `new · +${f.added}`) : f.whitespace ? 'whitespace only' : `+${f.added ?? 0} −${f.removed ?? 0}`)
 const fileLabel = (f: FileChange) => (f.from ? `${f.from} → ${f.path}` : f.path)
 
 export type ReviewDeps = {

@@ -76,7 +76,7 @@ export function pathOfPart(part: string): string | undefined {
   if (was && was !== '/dev/null') return unquote(was).replace(/^a\//, '')
   // No hunks (a binary file, or only its mode changed): "diff --git a/x b/x".
   const head = lines[0]!.match(/^diff --git (?:a\/.+|"a\/.+") (b\/.+|"b\/.+")$/)
-  return head && unquote(head[1]!).slice(2)
+  return head ? unquote(head[1]!).slice(2) : undefined
 }
 
 // git diff's text cut into each file's part.

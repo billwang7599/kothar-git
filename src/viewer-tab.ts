@@ -72,14 +72,16 @@ const STANDS: Record<NonNullable<Target['stands']>, string> = {
   kept: 'Subagent done, kept for later',
 }
 
-// How much a worktree changed, as one phrase: "3 files · +40 −2", and what of it isn't committed.
+// How much a worktree changed, as one phrase: "3 files · +40 −2", and what of it isn't committed. New files too large or
+// too many to count (new-lines.ts) are named, so the lines never read as fewer than they are without a word.
 export function worktreeSize(state: RepoState): string {
   const all = [...state.uncommitted, ...state.committed]
   const files = new Set(all.map((f) => f.path)).size
   const added = all.reduce((n, f) => n + (f.added ?? 0), 0)
   const removed = all.reduce((n, f) => n + (f.removed ?? 0), 0)
   const loose = new Set(state.uncommitted.map((f) => f.path)).size
-  const words = [plural(files, 'file'), `+${added} −${removed}`]
+  const uncounted = all.filter((f) => f.untracked && f.added === undefined && !f.binary).length
+  const words = [plural(files, 'file'), `+${added} −${removed}`, ...(uncounted ? [`lines of ${plural(uncounted, 'new file')} not counted`] : [])]
   if (loose && !state.committed.length) words.push('not committed')
   else if (loose) words.push('partly committed')
   return words.join(' · ')

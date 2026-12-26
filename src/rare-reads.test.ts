@@ -87,7 +87,7 @@ describe('the reads that rarely change', () => {
     const { run } = counting()
     const rare: RareCache = new Map()
     writeFileSync(join(dir, 'a.txt'), 'one\n')
-    expect((await repoState(run, { folder: dir, path: dir }, undefined, { rare })).uncommitted).toEqual([{ path: 'a.txt', untracked: true, seen: expect.any(String) }])
+    expect((await repoState(run, { folder: dir, path: dir }, undefined, { rare })).uncommitted).toEqual([{ path: 'a.txt', untracked: true, added: 1, removed: 0, seen: expect.any(String) }])
     sh(dir, 'add', '.')
     sh(dir, 'commit', '-q', '-m', 'first')
     writeFileSync(join(dir, 'a.txt'), 'one\ntwo\n')

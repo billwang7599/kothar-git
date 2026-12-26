@@ -206,7 +206,7 @@ describe('the Git tab', () => {
     })
     const view = await t.panel(id)
     const [row] = rowsIn(view)
-    expect(row!.description).toBe('3 files · +2 −1 · partly committed')
+    expect(row!.description).toBe('3 files · +3 −1 · partly committed')
     await t.panel(id, { action: row!.action! })
     const review = await t.panel(id, undefined, REVIEW)
     expect(review.type).toBe('split')

@@ -6,6 +6,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import type { Checkout, ExtensionHost } from '@kothar/extension-api'
 import { attributeKinds, DIFF_CONTEXT, generatedKind, PLAIN_NAMES } from './less-noise.ts'
+import { countNewLines } from './new-lines.ts'
 import { parseNumstat, type FileChange } from './numstat.ts'
 import { gitDirsOf, rareKeyOf, refsSignature, type RareCache, type RareReads } from './rare-reads.ts'
 import type { Group } from './review.ts'
@@ -405,6 +406,7 @@ export async function repoState(
     const trackedFiles = parseNumstat(tracked).map(stagedOf)
     state.uncommitted = [...(trackedW === undefined ? trackedFiles : withoutWhitespace(trackedFiles, parseNumstat(trackedW))), ...added]
     for (const f of state.uncommitted) f.seen = seenOf(path, f.path)
+    await countNewLines(path, state.uncommitted)
     const listed = [...new Set([...state.committed, ...state.uncommitted].map((f) => f.path))]
     // Which files .gitattributes marks generated: the same answer while HEAD, the attributes file and the list are.
     const attrsKey = listed.length && hasHead ? `attrs\n${path}\n${hasHead}\n${seenOf(path, '.gitattributes')}\n${listed.join('\0')}` : undefined
