@@ -97,13 +97,17 @@ export function anchorOf(rows: DiffRow[], start: number, end: number) {
   }
 }
 
-// Back from file lines to the diff's indexes, to draw a comment under its lines; undefined once they've left the diff.
-export function rowsOf(rows: DiffRow[], comment: Pick<ReviewComment, 'from' | 'to'>) {
+// Back from file lines to the diff's indexes, to draw a comment under its lines; undefined once they've left the diff or
+// say something else now, so a comment never sits under words it wasn't written about.
+export function rowsOf(rows: DiffRow[], comment: Pick<ReviewComment, 'from' | 'to'> & { quote?: string }) {
   if (!comment.from || !comment.to) return undefined
   const at = (id: LineId) => rows.findIndex((r) => r.commentable && r.old === id.old && r.new === id.new)
   const first = at(comment.from)
   const last = at(comment.to)
   if (first < 0 || last < first) return undefined
+  // Without each line's + or −: one that's committed or merged since is still the same line.
+  const words = (lines: string[]) => lines.map((l) => l.slice(1)).join('\n')
+  if (comment.quote && words(rows.slice(first, last + 1).map((r) => r.text)) !== words(comment.quote.split('\n'))) return undefined
   return { start: first, end: last }
 }
 

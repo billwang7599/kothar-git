@@ -106,3 +106,11 @@ describe('the message', () => {
     expect(reviewMessage([comment({})], [])).toMatch(/^Please apply this review comment/)
   })
 })
+
+it('a comment is never drawn under a line that says something else now', () => {
+  const diff = (sign: string, words: string) => diffRows(['diff --git a/a.txt b/a.txt', '--- a/a.txt', '+++ b/a.txt', '@@ -1,2 +1,2 @@', '-one', '+ONE', `${sign}${words}`].join('\n'))
+  const mine = comment({ from: { new: 2 }, to: { new: 2 }, start: 2, end: 2, quote: '+TWO' })
+  expect(viewComments(diff('+', 'TWO'), [mine])[0]).toMatchObject({ start: expect.any(Number) })
+  const [moved] = viewComments(diff('+', 'something else'), [mine])
+  expect(moved).toEqual({ id: mine.id, text: mine.text, label: 'a.txt, line 2' })
+})
