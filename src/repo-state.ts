@@ -5,7 +5,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import type { Checkout, ExtensionHost } from '@kothar/extension-api'
-import { attributeKinds, DIFF_CONTEXT, generatedKind } from './less-noise.ts'
+import { attributeKinds, DIFF_CONTEXT, generatedKind, PLAIN_NAMES } from './less-noise.ts'
 import { parseNumstat, type FileChange } from './numstat.ts'
 import { gitDirsOf, rareKeyOf, refsSignature, type RareCache, type RareReads } from './rare-reads.ts'
 import type { Group } from './review.ts'
@@ -436,12 +436,12 @@ export async function diffOf(run: Run, state: RepoState, group: Group, file: str
   const change = state[group].find((f) => f.path === file)
   if (!change) return ''
   const flags = [`-U${DIFF_CONTEXT}`, ...(whitespace ? ['-w'] : [])]
-  if (change.untracked) return git(run, path, ['diff', ...flags, '--no-index', '--', '/dev/null', file], [0, 1])
+  if (change.untracked) return git(run, path, [...PLAIN_NAMES, 'diff', ...flags, '--no-index', '--', '/dev/null', file], [0, 1])
   // A rename's diff needs both paths, or git sees only a new file.
   const paths = change.from ? [change.from, file] : [file]
-  if (group === 'uncommitted') return git(run, path, ['diff', ...flags, '--find-renames', 'HEAD', '--', ...paths])
+  if (group === 'uncommitted') return git(run, path, [...PLAIN_NAMES, 'diff', ...flags, '--find-renames', 'HEAD', '--', ...paths])
   const forkPoint = state.forkPoint ?? (await git(run, path, ['merge-base', state.base!, 'HEAD'])).trim()
-  return git(run, path, ['diff', ...flags, '--find-renames', forkPoint, 'HEAD', '--', ...paths])
+  return git(run, path, [...PLAIN_NAMES, 'diff', ...flags, '--find-renames', forkPoint, 'HEAD', '--', ...paths])
 }
 
 // A read's failure, as the pop-outs show it.

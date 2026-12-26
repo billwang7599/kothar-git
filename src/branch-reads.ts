@@ -3,6 +3,7 @@
 // (or the default branch). A branch's tip is a commit, which never
 // changes, so what's read for a tip is kept: picking a branch again reads nothing.
 import type { ExtensionHost } from '@kothar/extension-api'
+import { PLAIN_NAMES } from './less-noise.ts'
 import { parseNumstat, type FileChange } from './numstat.ts'
 import type { Branch, RepoStacks } from './stacks.ts'
 
@@ -60,15 +61,10 @@ export function summaryOf(commits: Commit[]): string {
 }
 
 // The path a file's part of a diff is about: its new name, or its old one when it was deleted.
-// Read with core.quotePath off, git quotes only names with a quote, backslash or control character in them.
-const unquote = (path: string) => {
-  if (!path.startsWith('"')) return path
-  try {
-    return JSON.parse(path) as string
-  } catch {
-    return path.slice(1, -1)
-  }
-}
+// Read with core.quotePath off, git quotes only names with a quote, backslash or control character in them, as C does.
+const ESCAPES: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' }
+const unquote = (path: string) =>
+  path.startsWith('"') ? path.slice(1, -1).replace(/\\([0-7]{3}|.)/g, (_, c: string) => (c.length === 3 ? String.fromCharCode(parseInt(c, 8)) : (ESCAPES[c] ?? c))) : path
 export function pathOfPart(part: string): string | undefined {
   const lines = part.split('\n', 12)
   const field = (prefix: string) => lines.find((l) => l.startsWith(prefix))?.slice(prefix.length).replace(/\t$/, '')
@@ -79,8 +75,8 @@ export function pathOfPart(part: string): string | undefined {
   const was = field('--- ')
   if (was && was !== '/dev/null') return unquote(was).replace(/^a\//, '')
   // No hunks (a binary file, or only its mode changed): "diff --git a/x b/x".
-  const head = lines[0]!.match(/^diff --git a\/(.+) b\/(.+)$/)
-  return head?.[2]
+  const head = lines[0]!.match(/^diff --git (?:a\/.+|"a\/.+") (b\/.+|"b\/.+")$/)
+  return head && unquote(head[1]!).slice(2)
 }
 
 // git diff's text cut into each file's part.
@@ -136,7 +132,7 @@ export function createBranchReads() {
     const found = diffs.get(key)
     if (found) return found
     const paths = from ? [from, file] : [file]
-    return unkeepOnError(diffs, key, git(run, repo, ['diff', `-U${CONTEXT}`, '--find-renames', `${below}...${tip}`, '--', ...paths]), below)
+    return unkeepOnError(diffs, key, git(run, repo, [...PLAIN_NAMES, 'diff', `-U${CONTEXT}`, '--find-renames', `${below}...${tip}`, '--', ...paths]), below)
   }
 
   // Every file's diff on the branch at once, cut by file: the Files view shows them all in one scroll. whitespace: leave
@@ -145,7 +141,7 @@ export function createBranchReads() {
     const key = `${repo}\n${below}\n${tip}${whitespace ? '\n-w' : ''}`
     const found = wholes.get(key)
     if (found) return found
-    const read = git(run, repo, ['-c', 'core.quotePath=false', 'diff', `-U${CONTEXT}`, ...(whitespace ? ['-w'] : []), '--find-renames', `${below}...${tip}`, '--']).then(splitDiff)
+    const read = git(run, repo, [...PLAIN_NAMES, 'diff', `-U${CONTEXT}`, ...(whitespace ? ['-w'] : []), '--find-renames', `${below}...${tip}`, '--']).then(splitDiff)
     return unkeepOnError(wholes, key, read, below)
   }
 
@@ -154,7 +150,7 @@ export function createBranchReads() {
     const key = `${repo}\n${sha}${whitespace ? '\n-w' : ''}`
     const found = diffs.get(key)
     if (found) return found
-    const read = git(run, repo, ['show', '--format=', `-U${CONTEXT}`, ...(whitespace ? ['-w'] : []), '--find-renames', sha, '--'])
+    const read = git(run, repo, [...PLAIN_NAMES, 'show', '--format=', `-U${CONTEXT}`, ...(whitespace ? ['-w'] : []), '--find-renames', sha, '--'])
     read.catch(() => diffs.get(key) === read && diffs.delete(key))
     return keep(diffs, key, read)
   }

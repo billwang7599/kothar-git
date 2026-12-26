@@ -11,7 +11,7 @@ import type { ChatDetail, ExtensionAction, ExtensionHost, ExtensionListItem, Ext
 import { belowOf, splitDiff, type Commit, type createBranchReads } from './branch-reads.ts'
 import type { BranchPr } from './gh-extras.ts'
 import { unchangedFileView, type LinkedFile } from './file-links.ts'
-import { blobDiff, DIFF_CONTEXT, fingerprints, generatedKind, keepBlob, loadReadAt, loadViewed, saveReadAt, saveViewed, viewKey } from './less-noise.ts'
+import { blobDiff, DIFF_CONTEXT, fingerprints, generatedKind, keepBlob, loadReadAt, loadViewed, PLAIN_NAMES, saveReadAt, saveViewed, viewKey } from './less-noise.ts'
 import type { FileChange } from './numstat.ts'
 import { diffOf, errorText, FILES_MAX, git, tryGit, type RepoState, type Target } from './repo-state.ts'
 import { anchorOf, commentIdAt, diffRows, lineLabel, loadComments, reviewMessage, saveComments, SENT_FILE, viewComments, type Group, type ReviewComment, type ReviewTarget } from './review.ts'
@@ -197,7 +197,7 @@ export function createViewerReview(deps: ReviewDeps) {
   // never change), and what isn't committed yet against HEAD, new files included.
   const worktreeDiffs = async (run: Run, state: RepoState, rows: FileRow[], whitespace: boolean) => {
     const { path } = state.target
-    const flags = ['-c', 'core.quotePath=false', 'diff', `-U${DIFF_CONTEXT}`, ...(whitespace ? ['-w'] : []), '--find-renames']
+    const flags = [...PLAIN_NAMES, 'diff', `-U${DIFF_CONTEXT}`, ...(whitespace ? ['-w'] : []), '--find-renames']
     try {
       const diffs = new Map<string, string>()
       if (rows.some((r) => r.group === 'committed') && state.forkPoint && state.head) {
