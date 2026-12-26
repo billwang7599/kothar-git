@@ -73,6 +73,16 @@ export function headBranchOf(path: string): string | null | undefined {
   return head.match(/^ref: refs\/heads\/(.+)$/)?.[1]
 }
 
+// The commit a worktree has checked out, from its files: null when there's none yet, undefined when they can't say.
+export function headShaOf(path: string): string | null | undefined {
+  const dirs = gitDirsOf(path)
+  const head = dirs && readOf(join(dirs.own, 'HEAD'))?.trim()
+  if (!head) return undefined
+  if (SHA.test(head)) return head
+  const ref = head.match(/^ref: (refs\/.+)$/)?.[1]
+  return ref ? refSha(path, ref) : undefined
+}
+
 // A fingerprint of what's the same for every worktree of a repo: its config (remotes), packed refs, origin's HEAD and
 // its main or master branch, which the default branch and the remotes are read from.
 export function repoSignature(path: string): string | undefined {

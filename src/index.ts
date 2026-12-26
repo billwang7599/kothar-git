@@ -3,18 +3,18 @@ import { basename } from 'node:path'
 import type { ChatDetail, Extension, ExtensionHost, ExtensionStorage, ExtensionValues, ExtensionView } from '@kothar/extension-api'
 import { cleanupCheckout, cleanupStrayWorktrees, cleanupSubagentCopies, createSweepMemo, newSweep } from './cleanup.ts'
 import { repoFileOf } from './file-links.ts'
-import { parseNumstat } from './numstat.ts'
 import { gitDirsOf, mayChangeRefs, rareKeyOf, type RareCache } from './rare-reads.ts'
 import { createBranchReads } from './branch-reads.ts'
 import { createRemote, fetchButton, fetchNotice } from './remote.ts'
 import { cachedStacks, settle, type StackCache } from './stacks.ts'
 import { loadOrder } from './stack-order.ts'
 import { fingerprints, loadReadAt, loadViewed, saveReadAt, saveViewed, staleTicks, viewKey } from './less-noise.ts'
-import { git, isRepo, repoState, targetsOf, tryGit, watchedNames, type RepoState, type Run, type Target } from './repo-state.ts'
+import { isRepo, repoState, targetsOf, tryGit, watchedNames, type RepoState, type Target } from './repo-state.ts'
 import { createGate, type Priority } from './gate.ts'
 import { headBranchOf, stateSignature } from './ref-files.ts'
 import { changedCount, keyOf, PANEL, plural, REVIEW, tabView, type RepoPart } from './viewer-tab.ts'
 import { createViewerReview } from './viewer-review.ts'
+import { changedSince, noteText, snapshot, startOf, type Snapshot } from './turn-files.ts'
 
 // The Git tab is a viewer and commenter: one plain list of what there is to look at (the changes being made now in
 // worktrees, the open pull requests, and branches with no pull request), each opening one review where the user reads
@@ -58,47 +58,16 @@ export {
 } from './repo-state.ts'
 export { PANEL, REVIEW } from './viewer-tab.ts'
 export { parseNumstat, type FileChange } from './numstat.ts'
+export { noteText } from './turn-files.ts'
 export type { Group } from './review.ts'
-
-// path → numstat line, and HEAD: enough to tell which files a turn touched.
-type Snapshot = { head?: string; files: Map<string, string> }
-
-async function snapshot(run: Run, path: string): Promise<Snapshot> {
-  const head = await tryGit(run, path, ['rev-parse', 'HEAD'])
-  const files = new Map<string, string>()
-  const tracked = head ? await git(run, path, ['diff', '--numstat', '--no-renames', 'HEAD']).catch(() => '') : ''
-  for (const f of parseNumstat(tracked)) files.set(f.path, `${f.added}/${f.removed}/${f.binary ?? ''}`)
-  const untracked = await git(run, path, ['ls-files', '--others', '--exclude-standard']).catch(() => '')
-  for (const file of untracked.split('\n').filter(Boolean)) files.set(file, 'new')
-  return { ...(head && { head }), files }
-}
-
-async function changedSince(run: Run, path: string, before: Snapshot, after: Snapshot) {
-  const changed = new Set<string>()
-  if (before.head && after.head && before.head !== after.head) {
-    const range = [before.head, after.head]
-    const committed = await git(run, path, ['diff', '--name-only', '--no-renames', ...range]).catch(() => '')
-    committed.split('\n').filter(Boolean).forEach((file) => changed.add(file))
-  }
-  for (const [file, line] of after.files) if (before.files.get(file) !== line) changed.add(file)
-  for (const file of before.files.keys()) if (!after.files.has(file)) changed.add(file)
-  return changed.size
-}
-
-export function noteText(counts: { branch: string; files: number }[]) {
-  const changed = counts.filter((c) => c.files > 0)
-  if (!changed.length) return undefined
-  const [first, ...rest] = changed
-  const others = rest.map((c) => `${c.files} on ${c.branch}`)
-  return [`${plural(first!.files, 'file')} changed on ${first!.branch}`, ...others].join(', ')
-}
 
 // The tab's Show more under subagent worktrees listed by name only.
 export const MORE_ACTION = 'more-worktrees'
 
 export function createGitExtension(options: { now?: () => number } = {}): Extension {
   const now = options.now ?? Date.now
-  const before = new Map<string, Map<string, Snapshot>>()
+  // Per chat, its own folders as they were when its turn started.
+  const before = new Map<string, Promise<Map<string, Snapshot>>>()
   const shownStates = new Map<string, RepoState[]>()
   const reuse = new Set<string>()
   // Per chat, its running shell commands and edits.
@@ -701,11 +670,13 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
     },
     async onTurnStarted({ chat }, context) {
       if (!chat.keepsContext || chat.worker) return
-      const host = gated(context.host, 'later')
-      const shots = new Map<string, Snapshot>()
-      // The space's own folders: what its subagents change in their worktrees is theirs, not this turn's.
-      for (const target of ownTargets(host, chat)) shots.set(target.path, await snapshot(host.run, target.path))
+      const host = gated(context.host, 'first')
+      // The space's own folders: what its subagents change in their worktrees is theirs, not this turn's. Kept before
+      // git answers, so a turn that ends sooner still finds it.
+      const starts = ownTargets(host, chat).map((t) => ({ path: t.path, start: startOf(t.path) }))
+      const shots = Promise.all(starts.map(async ({ path, start }) => [path, await snapshot(host.run, path, start)] as const)).then((all) => new Map(all))
       before.set(chat.id, shots)
+      await shots
     },
     onEvent(chat, event, { host }) {
       if (!chat.keepsContext) return
@@ -728,12 +699,13 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
       const host = gated(context.host, 'later')
       writing.delete(chat.id)
       gitting.delete(chat.id)
-      const shots = before.get(chat.id)
+      const pending = before.get(chat.id)
       before.delete(chat.id)
+      const shots = pending && (await pending.catch(() => undefined))
       if (!chat.worker && shots) {
         const counts: { branch: string; files: number }[] = []
         for (const target of ownTargets(host, chat)) {
-          const after = await snapshot(host.run, target.path)
+          const after = await snapshot(gated(context.host, 'first').run, target.path)
           // A checkout made during the turn started clean, from its folder's last commit.
           const head = shots.get(target.folder)?.head
           const start = shots.get(target.path) ?? { ...(head && { head }), files: new Map() }
