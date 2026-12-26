@@ -78,7 +78,13 @@ type Open = { ref: ItemRef; view: 'changes' | 'commits'; commit?: string; folds:
 // A diff the review drew, by a fingerprint of what it was about and its exact text: a comment written on it lands on
 // the lines the user saw, even if the files changed since.
 type Shown = { ref: ItemRef; group: Group; file: string; text: string; commit?: string; tip?: string }
-const SHOWN_MAX = 400
+// The diffs a comment can still land on, per chat: every one of the review as last drawn, however many files it has, and
+// the latest OLDER_MAX it drew before that (a diff that changed while the user typed, a review just left). Only the
+// OPEN_CHATS chats drawn last keep a whole review; the others keep OLDER_MAX of it.
+type Drawn = { open: Map<string, Shown>; older: Map<string, Shown> }
+export const OLDER_MAX = 400
+const OPEN_CHATS = 8
+const newest = (map: Map<string, Shown>, max: number) => (map.size > max ? new Map([...map].slice(-max)) : map)
 
 export const BRANCH_READ_FILE = 'branch-viewed.json'
 // A branch file's Read tick: a fingerprint of its diff when read, and the blob it was read at (from the diff's index
@@ -133,7 +139,7 @@ export type ReviewDeps = {
 export function createViewerReview(deps: ReviewDeps) {
   const { branchReads, storageOf } = deps
   const opened = new Map<string, Open>()
-  const shown = new Map<string, Map<string, Shown>>()
+  const shown = new Map<string, Drawn>()
   // Comments deleted lately, with where they stood, so Undo can put one back.
   const removed = new Map<string, { comment: ReviewComment; index: number }>()
   // Per space, the comment last deleted from a list (not under its lines, where the window offers Undo itself).
@@ -168,14 +174,23 @@ export function createViewerReview(deps: ReviewDeps) {
     if (!gone) return []
     return [{ type: 'notice', tone: 'info', text: 'Comment deleted.', buttons: [{ type: 'button', label: 'Undo', variant: 'normal', action: { name: 'comment', value: { id: gone.comment.id, text: gone.comment.text } } }] }]
   }
-  const remember = (chatId: string, s: Shown) => {
+  const remember = (drawn: Map<string, Shown>, s: Shown) => {
     const fp = diffFingerprint(`${JSON.stringify(s.ref)}\n${s.group}\n${s.file}\n${s.commit ?? ''}\n${s.text}`)
-    const map = shown.get(chatId) ?? new Map<string, Shown>()
-    shown.set(chatId, map)
-    map.delete(fp)
-    map.set(fp, s)
-    if (map.size > SHOWN_MAX) map.delete(map.keys().next().value!)
+    drawn.set(fp, s)
     return fp
+  }
+  const shownAs = (chatId: string, fp: string | undefined) => {
+    const kept = fp ? shown.get(chatId) : undefined
+    return kept?.open.get(fp!) ?? kept?.older.get(fp!)
+  }
+  // A review was drawn: its diffs are the open ones now, and those only the last draw had are older.
+  const keepDrawn = (chatId: string, drawn: Map<string, Shown>) => {
+    const was = shown.get(chatId)
+    const older = new Map([...(was?.older ?? []), ...(was?.open ?? [])].filter(([fp]) => !drawn.has(fp)))
+    shown.delete(chatId)
+    shown.set(chatId, { open: drawn, older: newest(older, OLDER_MAX) })
+    const idle = [...shown.keys()].slice(0, -OPEN_CHATS)
+    for (const id of idle) shown.set(id, { open: newest(shown.get(id)!.open, OLDER_MAX), older: new Map() })
   }
 
   // Every listed file's diff of a worktree, by file key: its committed work from where it starts (kept, as commits
@@ -400,7 +415,7 @@ export function createViewerReview(deps: ReviewDeps) {
   const isOpen = (r: FileRow, open: Open) => open.folds.get(r.key) ?? (!r.read && !r.file.generated)
 
   // A file's section: its name, its marks, its Read tick, and its diff with the comments on it.
-  const fileSection = (chatId: string, m: Model, open: Open, r: FileRow, comments: ReviewComment[], budget: { left: number }): ExtensionView => {
+  const fileSection = (chatId: string, m: Model, open: Open, r: FileRow, comments: ReviewComment[], budget: { left: number }, drawing: Map<string, Shown>): ExtensionView => {
     const diffs = m.diffs && !('error' in m.diffs) ? m.diffs : undefined
     const text = diffs?.get(r.key)
     const lines = text ? text.split('\n').length : 0
@@ -414,7 +429,7 @@ export function createViewerReview(deps: ReviewDeps) {
     else if (!drawn) children = [{ type: 'text', text: 'Opens when you unfold it.', tone: 'faint', small: true }]
     else if (!text.includes('\n@@')) children = [{ type: 'empty', text: r.file.binary ? 'A binary file: no lines to show.' : 'Only its name or mode changed.' }]
     else {
-      const fp = remember(chatId, { ref: m.ref, group: r.group, file: r.file.path, text, ...(m.tip && { tip: m.tip }) })
+      const fp = remember(drawing, { ref: m.ref, group: r.group, file: r.file.path, text, ...(m.tip && { tip: m.tip }) })
       // A file link to this file, at its line.
       const link = m.ref.kind === 'worktree' ? linked.get(chatId) : undefined
       const sinceLine: ExtensionView[] =
@@ -505,7 +520,7 @@ export function createViewerReview(deps: ReviewDeps) {
     }
   }
 
-  const commitsBody = async (host: ExtensionHost, chatId: string, m: Model, open: Open, comments: ReviewComment[]): Promise<ExtensionView[]> => {
+  const commitsBody = async (host: ExtensionHost, chatId: string, m: Model, open: Open, comments: ReviewComment[], drawing: Map<string, Shown>): Promise<ExtensionView[]> => {
     if (!m.commits.length) return [{ type: 'empty', text: 'No commits of its own yet.' }]
     const sha = m.commits.find((c) => c.sha === open.commit)?.sha ?? m.commits[0]!.sha
     const whitespace = deps.hidesWhitespace(host, chatId)
@@ -517,7 +532,7 @@ export function createViewerReview(deps: ReviewDeps) {
           ? [{ type: 'empty', text: 'This commit changes no lines.' }]
           : [...splitDiff(diff)].map(([path, text]): ExtensionView => {
               const mine = comments.filter((c) => c.commit === sha && c.file === path)
-              const fp = remember(chatId, { ref: m.ref, group: 'committed', file: path, text, commit: sha, ...(m.tip && { tip: m.tip }) })
+              const fp = remember(drawing, { ref: m.ref, group: 'committed', file: path, text, commit: sha, ...(m.tip && { tip: m.tip }) })
               return {
                 type: 'section',
                 title: path,
@@ -646,7 +661,8 @@ export function createViewerReview(deps: ReviewDeps) {
       ? [{ type: 'segmented', label: 'Show', value: open.view, action: 'view', options: [{ value: 'changes', label: `All changes · ${plural(m.rows.length, 'file')}` }, { value: 'commits', label: `By commit · ${commits}` }] }]
       : []
     let body: ExtensionView[]
-    if (open.view === 'commits' && commits) body = await commitsBody(host, chat.id, m, open, here)
+    const drawing = new Map<string, Shown>()
+    if (open.view === 'commits' && commits) body = await commitsBody(host, chat.id, m, open, here, drawing)
     else if (m.diffs && 'error' in m.diffs) body = [{ type: 'text', text: `Couldn’t read the changes: ${m.diffs.error}`, tone: 'error', small: true }]
     else if (!m.rows.length) body = [{ type: 'empty', text: m.empty }]
     else {
@@ -661,9 +677,10 @@ export function createViewerReview(deps: ReviewDeps) {
             { type: 'button', label: anyOpen ? 'Collapse all' : 'Expand all', icon: anyOpen ? 'collapse' : 'expand', variant: 'ghost', action: { name: 'fold-all', value: anyOpen } },
           ],
         },
-        ...m.rows.map((r) => fileSection(chat.id, m, open, r, here, budget)),
+        ...m.rows.map((r) => fileSection(chat.id, m, open, r, here, budget, drawing)),
       ]
     }
+    keepDrawn(chat.id, drawing)
     return { type: 'split', open: true, side: sideOf(host, chat.id, m, all, here), main: { type: 'stack', gap: 'normal', children: [...head, ...tabs, ...orphans(m, here), ...body] } }
   }
 
@@ -777,7 +794,7 @@ export function createViewerReview(deps: ReviewDeps) {
         } else return
       } else {
         // On the very diff the user saw: its lines by their numbers in the files, with the lines quoted.
-        const s = fp ? shown.get(chat.id)?.get(fp) : undefined
+        const s = shownAs(chat.id, fp)
         if (!s) throw new Error('That diff isn’t open any more. Your comment wasn’t saved; open the file again and write it there.')
         const lines = anchorOf(diffRows(s.text), Number(value.start), Number(value.end))
         if (!lines) throw new Error('Those lines can’t take a comment')
@@ -820,7 +837,7 @@ export function createViewerReview(deps: ReviewDeps) {
     }
     if (name === 'viewed') {
       // The section's tick (the file's key as value) or V in a diff (the diff's fingerprint in the name).
-      const s = fp ? shown.get(chat.id)?.get(fp) : undefined
+      const s = shownAs(chat.id, fp)
       const ref = s?.ref ?? open?.ref
       const key = s ? fileKeyOf(s.group, s.file) : typeof action.value === 'string' ? action.value : undefined
       if (!ref || !key || s?.commit) return
@@ -829,7 +846,7 @@ export function createViewerReview(deps: ReviewDeps) {
       return
     }
     if (name === 'edit') {
-      const s = fp ? shown.get(chat.id)?.get(fp) : undefined
+      const s = shownAs(chat.id, fp)
       const v = (action.value ?? {}) as { line?: unknown; path?: unknown; file?: unknown }
       const line = Number(v.line)
       const where = s && s.ref.kind === 'worktree' ? join(s.ref.path, s.file) : typeof v.path === 'string' && typeof v.file === 'string' ? join(v.path, v.file) : undefined
