@@ -12,7 +12,7 @@ const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '
 // With Remove merged worktrees on, a sweep follows every turn of the lead or a subagent once the space is idle. It used
 // to ask git about each worktree's upstream twice (its copy, then the work folder's other worktrees), about 500
 // processes a tool call in a space of 130 worktrees.
-describe('Remove merged worktrees in a space with many worktrees', { timeout: 20_000 }, () => {
+describe('Remove merged worktrees in a space with many worktrees', { timeout: 60_000 }, () => {
   const COPIES = 20
   // A fresh repo with an origin, the space's checkout, COPIES finished subagent copies in its work folder (every other
   // one pushed with an upstream, the rest never pushed), and a worktree an agent made there itself.

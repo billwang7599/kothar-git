@@ -11,6 +11,7 @@ import type { Machine, SessionOptions } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { cleanupCheckout, cleanupStrayWorktrees, cleanupSubagentCopies } from './cleanup.ts'
 import { createGitExtension } from './index.ts'
+import { shInTurn } from './review-kit.test-helper.ts'
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -179,8 +180,7 @@ function tempDir() {
 
 const until = (check: () => boolean) => waitUntil(check, { tries: 1000 })
 
-const sh = (cwd: string, ...args: string[]) =>
-  execFileSync('git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' })
+const sh = shInTurn
 
 describe('after a turn, with real git', () => {
   // A repo with an origin; the agent's first turn makes feat/x in its checkout, commits and pushes it.

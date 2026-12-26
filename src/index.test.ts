@@ -10,6 +10,7 @@ import { startCore } from '@kothar/core/main'
 import type { ClientMessage, CoreMessage, Machine, SessionOptions } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { checksOf, createGitExtension, diffOf, LIVE_REFRESH_MS, noteText, parseNumstat, repoState, REVIEW, targetsOf, type RepoState } from './index.ts'
+import { shInTurn } from './review-kit.test-helper.ts'
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -24,8 +25,7 @@ function tempDir() {
 
 const until = (check: () => boolean) => waitUntil(check, { tries: 600 })
 
-const sh = (cwd: string, ...args: string[]) =>
-  execFileSync('git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' })
+const sh = shInTurn
 
 function repo() {
   const dir = tempDir()

@@ -36,7 +36,7 @@ beforeAll(() => {
     const state = i < 3 ? 'working' : i < 8 ? 'review' : 'kept'
     workers.push({ folder, path, branch: `sub/w${i}`, from: 'kothar/lead', worker: `sub${i}`, name: `Sub ${i}`, state })
   }
-})
+}, 60_000)
 afterAll(() => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })

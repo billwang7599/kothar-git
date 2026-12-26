@@ -97,3 +97,17 @@ export const press = (act: (name: string, value?: unknown) => unknown, b: Button
   if (!b) throw new Error('No such button')
   return act(b.action.name, b.action.value)
 }
+
+/**
+ * git as an agent of a turn runs it: Kothar's own `git status` at the turn's start may hold the index lock for a moment,
+ * so a refused command is tried again, as an agent would.
+ */
+export function shInTurn(cwd: string, ...args: string[]): string {
+  for (let tries = 0; ; tries++) {
+    try {
+      return execFileSync('git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args], { encoding: 'utf8', stdio: 'pipe' })
+    } catch (error) {
+      if (tries >= 200 || !String(error).includes('index.lock')) throw error
+    }
+  }
+}
