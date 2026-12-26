@@ -15,7 +15,7 @@ and comments: to commit, push, merge or clean up, ask the agent in the chat.
   - Long lists show a page at a time with **Show more**, and a search box finds titles, numbers and branch names.
 - **One review for all of them:** a row opens straight on its files and diffs. The top says what it is, what it's
   compared with ("Compared with #41, the pull request below it in its stack. Only this pull request’s own changes
-  show"), its size, and whether it's on GitHub or only on this Mac. **By commit** shows the same changes a commit at a
+  show"), its size, and whether it's on GitHub or only on this computer. **By commit** shows the same changes a commit at a
   time.
 - **Comment on lines:** click a line in a diff (Shift-click a second for a range), type, save. Comments show under their
   lines, with Edit and Delete. Beside the files, **N comments waiting** and **Send** give every comment to the agent in

@@ -119,7 +119,7 @@ it('lists no files and no Read buttons in the tab: one row for the worktree open
   const { draw } = setup(dir)
   const tab = await draw(PANEL)
   const items = views(tab).flatMap((v) => (v.type === 'list' ? v.items : []))
-  expect(items.map((i) => i.label)).toEqual(['This space’s worktree'])
+  expect(items.map((i) => i.label)).toEqual(['Your folder'])
   expect(items[0]).toMatchObject({ popup: REVIEW, action: { name: 'open', value: { kind: 'worktree', path: dir } } })
   expect(views(tab).some((v) => v.type === 'button' && /viewed|read/i.test(v.label))).toBe(false)
 })

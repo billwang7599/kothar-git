@@ -172,16 +172,18 @@ describe('the Git tab', () => {
     const view = await t.panel(id)
     // One row, named for what it is, its size on the line under it; no file rows and no buttons in it.
     const rows = rowsIn(view)
-    expect(rows.map((r) => [r.label, r.description])).toEqual([['This space’s worktree', '1 file · +0 −1 · not committed']])
+    expect(rows.map((r) => [r.label, r.description])).toEqual([['Your folder', '1 file · +0 −1 · not committed']])
     expect(rows[0]).toMatchObject({ popup: REVIEW, action: { name: 'open', value: { kind: 'worktree', path: dir } } })
     // Pull requests waits for a Fetch, and says so.
     expect(sectionsIn(view).map((s) => s.title)).toEqual(['Changes being made now', 'Pull requests'])
-    expect(textOf(view)).toContain('Fetch to see this repo’s open pull requests. Nothing is asked of GitHub until you do.')
+    expect(textOf(view)).toContain('Press Fetch above to see this repo’s open pull requests. Nothing is asked of GitHub until you do.')
     // Fetch, then Read git again as an icon, sit on the tab's title line; nothing to stage, commit or push anywhere.
     expect(headerOf(view)).toEqual([
       expect.objectContaining({ label: 'Fetch', variant: 'ghost', action: { name: 'fetch' } }),
       expect.objectContaining({ label: 'Read git again', icon: 'refresh' }),
     ])
+    // One Fetch in the whole tab.
+    expect(buttonsIn(view)).not.toContain('Fetch')
     expect(buttonsIn(view).some((b) => /stage|commit|push|checks|try it|delete/i.test(b))).toBe(false)
   })
 

@@ -55,9 +55,13 @@ export function ago(at: number, now: number): string {
   return days === 1 ? 'yesterday' : days < 60 ? `${days} days ago` : `${Math.floor(days / 30)} months ago`
 }
 
-// A worktree's name: a subagent's by its task, the space's own as such.
+// Whether the chat works right in the user's folder, with no worktree of its own (yet).
+export const inPlace = (target: Target) => !target.stands && (!target.checkout || target.path === target.folder)
+
+// A worktree's name: a subagent's by its task, the space's own as such, and the user's folder as theirs.
 export function worktreeTitle(target: Target, several: boolean) {
   if (target.label) return target.label
+  if (inPlace(target)) return several ? `Your folder “${basename(target.folder)}”` : 'Your folder'
   return several ? `This space’s worktree of ${basename(target.folder)}` : 'This space’s worktree'
 }
 
@@ -173,7 +177,7 @@ function prRows(input: TabInput, popup: string): Row[] {
     for (const [name, pr] of part.prs ?? []) {
       const b = part.stacks?.byName.get(name)
       const ref: ItemRef = { kind: 'branch', repo: part.path, branch: name }
-      const words = [`#${pr.number}`, b ? onWords(b, part) : 'Not fetched to this Mac yet', ...(b ? [ago(b.date * 1000, input.now)] : []), ...(several ? [part.name] : [])]
+      const words = [`#${pr.number}`, b ? onWords(b, part) : 'Not fetched to this computer yet', ...(b ? [ago(b.date * 1000, input.now)] : []), ...(several ? [part.name] : [])]
       const badges: NonNullable<ExtensionListItem['badges']> = [
         ...(pr.checks === 'failing' ? [{ text: 'checks failing', tone: 'error' as const }] : []),
         ...(b?.ahead && b.pushed ? [{ text: 'newer here than on GitHub', tone: 'warning' as const }] : []),
@@ -207,7 +211,7 @@ function localRows(input: TabInput, popup: string): { rows: Row[]; local: number
       const ref: ItemRef = { kind: 'branch', repo: part.path, branch: b.name }
       const mine = !b.pushed || b.noRemote
       if (mine) local++
-      const where = b.noRemote ? 'Only on this Mac (no remote)' : mine ? 'Only on this Mac' : 'On GitHub, no pull request'
+      const where = b.noRemote ? 'Only on this computer (no remote)' : mine ? 'Only on this computer' : 'On GitHub, no pull request'
       const words = [where, onWords(b, part), plural(b.adds, 'commit'), ago(b.date * 1000, input.now), ...(several ? [part.name] : [])]
       const label = b.subject || b.name
       const badges = commentBadge(commentsOn(input.comments, ref).length)
@@ -310,7 +314,7 @@ export function tabView(input: TabInput, popup: string): ExtensionView[] {
     open: folded('now', true),
     badges: count(worktrees.length),
     children: [
-      ...(worktrees.length ? shownRows(worktrees, 'now', input) : [{ type: 'text' as const, text: 'No worktree has changes right now.', tone: 'muted' as const, small: true }]),
+      ...(worktrees.length ? shownRows(worktrees, 'now', input) : [{ type: 'text' as const, text: 'No changes right now.', tone: 'muted' as const, small: true }]),
       ...(searching ? [] : unread),
     ],
   })
@@ -326,7 +330,7 @@ export function tabView(input: TabInput, popup: string): ExtensionView[] {
     open: folded('prs', true),
     ...(fetched && { badges: count(prs.length) }),
     children: !fetched
-      ? [{ type: 'empty', text: 'Fetch to see this repo’s open pull requests. Nothing is asked of GitHub until you do.', action: { type: 'button', label: 'Fetch', action: { name: 'fetch' } } }]
+      ? [{ type: 'empty', text: 'Press Fetch above to see this repo’s open pull requests. Nothing is asked of GitHub until you do.' }]
       : [
           ...(asOf && !searching ? [{ type: 'text' as const, text: asOf, tone: 'muted' as const, small: true }] : []),
           ...(prs.length ? shownRows(prs, 'prs', input) : [{ type: 'text' as const, text: 'No open pull requests.', tone: 'muted' as const, small: true }]),
@@ -347,8 +351,8 @@ export function tabView(input: TabInput, popup: string): ExtensionView[] {
         {
           type: 'text',
           text: pushed
-            ? `${plural(onlyHere, 'branch')} only on this Mac, and ${pushed} on GitHub with no pull request. Newest first.`
-            : `${onlyHere === 1 ? 'A branch' : 'Branches'} only on this Mac, never pushed. Newest first.`,
+            ? `${plural(onlyHere, 'branch')} only on this computer, and ${pushed} on GitHub with no pull request. Newest first.`
+            : `${onlyHere === 1 ? 'A branch' : 'Branches'} only on this computer, never pushed. Newest first.`,
           tone: 'muted',
           small: true,
         },

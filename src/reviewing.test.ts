@@ -74,14 +74,14 @@ it('reads which files are staged, or partly staged', async () => {
   expect(staged).toEqual({ 'a.txt': 'all', 'b.txt': 'part', 'old name.txt': undefined })
 })
 
-it('says "not pushed: only on this Mac" only for a worktree with commits in a repo with a remote', async () => {
+it('says "not pushed: only on this computer" only for a worktree with commits in a repo with a remote', async () => {
   // The review's line on where the work is.
   const where = async (dir: string) => texts(await reviewOf(dir).open()).join('\n')
   const dir = repo()
   sh(dir, 'checkout', '-q', '-b', 'work')
   writeFileSync(join(dir, 'a.txt'), 'two\n')
   sh(dir, 'commit', '-q', '-am', 'second')
-  expect(await where(dir)).toContain('Only on this Mac (the repo has no remote).')
+  expect(await where(dir)).toContain('Only on this computer (the repo has no remote).')
   sh(dir, 'remote', 'add', 'origin', 'https://example.invalid/r.git')
-  expect(await where(dir)).toContain('not pushed: only on this Mac.')
+  expect(await where(dir)).toContain('not pushed: only on this computer.')
 })

@@ -18,7 +18,7 @@ import { anchorOf, commentIdAt, diffRows, lineLabel, loadComments, reviewMessage
 import { stoppedNotice } from './stopped.ts'
 import type { Branch, RepoStacks } from './stacks.ts'
 import { placeComments, repoNow, type Waiting } from './waiting.ts'
-import { ago, commentRow, commentsOn, DELETE_LISTED, type ItemRef, plural, refOf, sameRef, worktreeSize, worktreeTitle } from './viewer-tab.ts'
+import { ago, commentRow, commentsOn, DELETE_LISTED, inPlace, type ItemRef, plural, refOf, sameRef, worktreeSize, worktreeTitle } from './viewer-tab.ts'
 
 type Run = ExtensionHost['run']
 
@@ -282,13 +282,15 @@ export function createViewerReview(deps: ReviewDeps) {
     const base = (state.base ?? 'main').replace(/^(refs\/)?(remotes\/)?origin\//, '')
     const who = target.stands
       ? `A subagent’s worktree. ${target.stands === 'working' ? 'The subagent is still working, so this changes as it goes.' : target.stands === 'review' ? 'The subagent is done and waiting for you.' : 'The subagent is done; its work was kept for later.'}`
-      : 'This space’s own worktree.'
+      : inPlace(target)
+        ? 'Your own folder: the chat works right in it.'
+        : 'This space’s own worktree.'
     const onGitHub = !state.remote
-      ? 'Only on this Mac (the repo has no remote).'
+      ? 'Only on this computer (the repo has no remote).'
       : loose && !state.committed.length
-        ? 'Nothing committed yet: only on this Mac.'
+        ? 'Nothing committed yet: only on this computer.'
         : !state.upstream || state.ahead
-          ? `${loose ? 'Partly committed; ' : ''}not pushed: only on this Mac.`
+          ? `${loose ? 'Partly committed; ' : ''}not pushed: only on this computer.`
           : `Its commits are on GitHub${loose ? `; ${plural(loose, 'file')} not committed yet` : ''}.`
     const commitCount = (own?.commits.length ?? 0) + (own?.more ?? 0)
     const stopped = stoppedNotice(state.stopped, state.branch)
@@ -334,7 +336,7 @@ export function createViewerReview(deps: ReviewDeps) {
     const b = stacks.byName.get(ref.branch)
     if (!b) {
       return pr
-        ? { type: 'empty', title: pr.title || `Pull request #${pr.number}`, text: `Its branch, ${ref.branch}, isn’t on this Mac yet. Fetch in the Git tab, then open it again.` }
+        ? { type: 'empty', title: pr.title || `Pull request #${pr.number}`, text: `Its branch, ${ref.branch}, isn’t on this computer yet. Fetch in the Git tab, then open it again.` }
         : { type: 'empty', title: 'This branch is gone', text: `${ref.branch} was deleted or merged since. The Git tab shows what’s there now.` }
     }
     const whitespace = deps.hidesWhitespace(host, chat.id)
@@ -346,10 +348,10 @@ export function createViewerReview(deps: ReviewDeps) {
     const what = pr
       ? `Pull request #${pr.number}, open on GitHub${b.local && b.ahead ? `, with ${plural(b.ahead, 'newer commit')} here not pushed yet` : ''}.${pr.checks === 'failing' ? ' Its checks are failing.' : ''}`
       : b.noRemote
-        ? 'A branch only on this Mac (the repo has no remote).'
+        ? 'A branch only on this computer (the repo has no remote).'
         : b.pushed
           ? `A branch on GitHub with no pull request${b.ahead ? `, with ${plural(b.ahead, 'newer commit')} here not pushed yet` : ''}.`
-          : 'A branch only on this Mac, never pushed.'
+          : 'A branch only on this computer, never pushed.'
     const own = pr ? 'this pull request’s' : 'this branch’s'
     const below_ = depth === 1 ? 'the one below it' : `the ${depth} below it`
     const compared = b.merged
