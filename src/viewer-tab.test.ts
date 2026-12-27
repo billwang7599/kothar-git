@@ -47,19 +47,21 @@ describe('the Git tab as one list', () => {
     const views = tabView(
       input({
         worktrees: [
-          worktree('/w/own'),
+          worktree('/w/own', {}, { checkout: { folder: '/repo', path: '/w/own', branch: 'b' } as never }),
+          worktree('/repo'),
           worktree('/w/sub', { committed: [{ path: 'b.ts', added: 5, removed: 0 }] }, { label: 'Fix session expiry', stands: 'review' }),
         ],
       }),
       REVIEW,
     )
     const now = section(views, 'Changes being made now')
-    expect(now.badges).toEqual([{ text: '2', tone: 'faint' }])
+    expect(now.badges).toEqual([{ text: '3', tone: 'faint' }])
     expect(items(now).map((i) => [i.label, i.description])).toEqual([
       ['This space’s worktree', '1 file · +2 −1 · not committed'],
+      ['Your folder', '1 file · +2 −1 · not committed'],
       ['Fix session expiry', 'Subagent done, waiting for you · 2 files · +7 −1 · partly committed'],
     ])
-    expect(items(now)[1]).toMatchObject({ popup: REVIEW, action: { name: 'open', value: { kind: 'worktree', path: '/w/sub' } } })
+    expect(items(now)[2]).toMatchObject({ popup: REVIEW, action: { name: 'open', value: { kind: 'worktree', path: '/w/sub' } } })
   })
 
   it('lists one row a pull request by its title and number, newest first, and counts only pull requests', () => {
@@ -80,7 +82,7 @@ describe('the Git tab as one list', () => {
     const local = section(views, 'Not on GitHub yet')
     expect(local).toMatchObject({ open: false, badges: [{ text: '2', tone: 'faint' }] })
     expect(labels(local).sort()).toEqual(['Work on spike', 'Work on try/x'])
-    expect(items(local)[0]!.description).toMatch(/^Only on this Mac · On main · 1 commit · /)
+    expect(items(local)[0]!.description).toMatch(/^Only on this computer · On main · 1 commit · /)
   })
 
   it('keeps the default branch, merged, hidden and gone branches, and ones a listed worktree has out, out of the list', () => {
@@ -100,7 +102,8 @@ describe('the Git tab as one list', () => {
     const views = tabView(input({}, { stacks: stacksOf([branch('feat/a')]) }), REVIEW)
     const prPart = section(views, 'Pull requests')
     expect(prPart.badges).toBeUndefined()
-    expect(prPart.children[0]).toMatchObject({ type: 'empty', action: { label: 'Fetch', action: { name: 'fetch' } } })
+    // The tab's one Fetch button is on its title line; this says where.
+    expect(prPart.children).toEqual([{ type: 'empty', text: expect.stringMatching(/^Press Fetch above/) }])
     // With some branches pushed and none with a pull request known, the part says so in its title.
     expect(section(views, 'No pull request yet')).toBeDefined()
   })

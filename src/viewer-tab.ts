@@ -7,8 +7,9 @@ import { basename } from 'node:path'
 import type { ExtensionListItem, ExtensionView } from '@kothar/extension-api'
 import type { BranchPr } from './gh-extras.ts'
 import type { RepoState, Target } from './repo-state.ts'
-import type { ReviewComment } from './review.ts'
+import { lineLabel, type ReviewComment } from './review.ts'
 import type { Branch, RepoStacks } from './stacks.ts'
+import type { Waiting } from './waiting.ts'
 
 export const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : /(s|sh|ch|x)$/.test(one) ? 'es' : 's'}`
 
@@ -30,8 +31,18 @@ export const sameRef = (a: ItemRef | undefined, b: ItemRef | undefined) =>
   !!a && !!b && (a.kind === 'worktree' ? b.kind === 'worktree' && a.path === b.path : b.kind === 'branch' && a.repo === b.repo && a.branch === b.branch)
 
 // The comments an item has waiting: a worktree's are on its path with no branch, a branch's name it.
-export const commentsOn = (comments: ReviewComment[], ref: ItemRef) =>
+export const commentsOn = <C extends ReviewComment>(comments: C[], ref: ItemRef) =>
   comments.filter((c) => (ref.kind === 'worktree' ? c.path === ref.path && c.branch === undefined : c.path === ref.repo && c.branch === ref.branch))
+
+// A waiting comment as a row of its own, with Delete.
+export const DELETE_LISTED = 'delete-comment'
+export const commentRow = (c: ReviewComment, description: string): ExtensionListItem => ({
+  key: c.id,
+  label: c.text,
+  wrap: true,
+  description,
+  button: { label: 'Delete', hint: 'Delete this comment', action: { name: DELETE_LISTED, value: c.id } },
+})
 
 // "5 min ago", "3 h ago", "yesterday", "4 days ago", from a time in ms.
 export function ago(at: number, now: number): string {
@@ -44,9 +55,13 @@ export function ago(at: number, now: number): string {
   return days === 1 ? 'yesterday' : days < 60 ? `${days} days ago` : `${Math.floor(days / 30)} months ago`
 }
 
-// A worktree's name: a subagent's by its task, the space's own as such.
+// Whether the chat works right in the user's folder, with no worktree of its own (yet).
+export const inPlace = (target: Target) => !target.stands && (!target.checkout || target.path === target.folder)
+
+// A worktree's name: a subagent's by its task, the space's own as such, and the user's folder as theirs.
 export function worktreeTitle(target: Target, several: boolean) {
   if (target.label) return target.label
+  if (inPlace(target)) return several ? `Your folder “${basename(target.folder)}”` : 'Your folder'
   return several ? `This space’s worktree of ${basename(target.folder)}` : 'This space’s worktree'
 }
 
@@ -57,14 +72,16 @@ const STANDS: Record<NonNullable<Target['stands']>, string> = {
   kept: 'Subagent done, kept for later',
 }
 
-// How much a worktree changed, as one phrase: "3 files · +40 −2", and what of it isn't committed.
+// How much a worktree changed, as one phrase: "3 files · +40 −2", and what of it isn't committed. New files too large or
+// too many to count (new-lines.ts) are named, so the lines never read as fewer than they are without a word.
 export function worktreeSize(state: RepoState): string {
   const all = [...state.uncommitted, ...state.committed]
   const files = new Set(all.map((f) => f.path)).size
   const added = all.reduce((n, f) => n + (f.added ?? 0), 0)
   const removed = all.reduce((n, f) => n + (f.removed ?? 0), 0)
   const loose = new Set(state.uncommitted.map((f) => f.path)).size
-  const words = [plural(files, 'file'), `+${added} −${removed}`]
+  const uncounted = all.filter((f) => f.untracked && f.added === undefined && !f.binary).length
+  const words = [plural(files, 'file'), `+${added} −${removed}`, ...(uncounted ? [`lines of ${plural(uncounted, 'new file')} not counted`] : [])]
   if (loose && !state.committed.length) words.push('not committed')
   else if (loose) words.push('partly committed')
   return words.join(' · ')
@@ -93,7 +110,7 @@ export type TabInput = {
   // Subagent worktrees not read yet (a busy space reads them a few at a time).
   unread: number
   repos: RepoPart[]
-  comments: ReviewComment[]
+  comments: Waiting[]
   now: number
   fetchedAt?: number
   query?: string
@@ -162,7 +179,7 @@ function prRows(input: TabInput, popup: string): Row[] {
     for (const [name, pr] of part.prs ?? []) {
       const b = part.stacks?.byName.get(name)
       const ref: ItemRef = { kind: 'branch', repo: part.path, branch: name }
-      const words = [`#${pr.number}`, b ? onWords(b, part) : 'Not fetched to this Mac yet', ...(b ? [ago(b.date * 1000, input.now)] : []), ...(several ? [part.name] : [])]
+      const words = [`#${pr.number}`, b ? onWords(b, part) : 'Not fetched to this computer yet', ...(b ? [ago(b.date * 1000, input.now)] : []), ...(several ? [part.name] : [])]
       const badges: NonNullable<ExtensionListItem['badges']> = [
         ...(pr.checks === 'failing' ? [{ text: 'checks failing', tone: 'error' as const }] : []),
         ...(b?.ahead && b.pushed ? [{ text: 'newer here than on GitHub', tone: 'warning' as const }] : []),
@@ -196,7 +213,7 @@ function localRows(input: TabInput, popup: string): { rows: Row[]; local: number
       const ref: ItemRef = { kind: 'branch', repo: part.path, branch: b.name }
       const mine = !b.pushed || b.noRemote
       if (mine) local++
-      const where = b.noRemote ? 'Only on this Mac (no remote)' : mine ? 'Only on this Mac' : 'On GitHub, no pull request'
+      const where = b.noRemote ? 'Only on this computer (no remote)' : mine ? 'Only on this computer' : 'On GitHub, no pull request'
       const words = [where, onWords(b, part), plural(b.adds, 'commit'), ago(b.date * 1000, input.now), ...(several ? [part.name] : [])]
       const label = b.subject || b.name
       const badges = commentBadge(commentsOn(input.comments, ref).length)
@@ -236,6 +253,24 @@ function shownRows(rows: Row[], key: string, input: TabInput): ExtensionView[] {
   ]
 }
 
+// Comments with no row in the tab to open them from (their worktree or branch is gone, or has nothing to list now): each
+// on its own row, so every comment the Send button counts can be read and deleted. One whose changes can still be
+// opened opens them.
+function elsewhereRows(input: TabInput, listed: Row[], popup: string): ExtensionListItem[] {
+  const refs = listed.map((r) => refOf(r.item.action?.value)).filter((r) => r !== undefined)
+  return input.comments
+    .filter((c) => !refs.some((ref) => commentsOn([c], ref).length))
+    .map((c) => {
+      const stacks = input.repos.find((r) => r.path === c.path)?.stacks
+      const branchGone = c.branch !== undefined && !c.gone && !!stacks && !stacks.byName.has(c.branch)
+      const ref: ItemRef = c.branch === undefined ? { kind: 'worktree', path: c.path } : { kind: 'branch', repo: c.path, branch: c.branch }
+      return {
+        ...commentRow(c, `${lineLabel(c)} · ${branchGone ? `Its branch, ${c.branch}, is gone` : c.where}`),
+        ...(!c.gone && !branchGone && { action: { name: OPEN_ACTION, value: ref }, popup }),
+      }
+    })
+}
+
 const count = (n: number) => [{ text: String(n), tone: 'faint' as const }]
 
 export function tabView(input: TabInput, popup: string): ExtensionView[] {
@@ -250,6 +285,21 @@ export function tabView(input: TabInput, popup: string): ExtensionView[] {
   if (total > SEARCH_OVER || searching)
     parts.push({ type: 'search', key: 'git-tab', value: input.query ?? '', placeholder: 'Search titles, #numbers, branches', label: 'Search the Git tab', action: 'search' })
   if (input.sent) parts.push({ type: 'notice', tone: 'info', text: `Sent ${plural(input.sent.count, 'comment')} to the agent ${ago(input.sent.at, input.now)}. Its reply is in the chat.` })
+
+  const elsewhere = searching ? [] : elsewhereRows(input, [...worktrees, ...prs, ...local], popup)
+  if (elsewhere.length)
+    parts.push({
+      type: 'section',
+      title: 'Other comments waiting',
+      key: 'comments',
+      fold: 'fold',
+      open: folded('comments', true),
+      badges: count(elsewhere.length),
+      children: [
+        { type: 'text', text: 'Written on changes that aren’t in the lists below. Send gives them to the agent with the rest.', tone: 'muted', small: true },
+        { type: 'list', label: 'Other comments waiting', items: elsewhere },
+      ],
+    })
 
   // Changes being made now.
   const unread: ExtensionView[] = input.unread
@@ -266,7 +316,7 @@ export function tabView(input: TabInput, popup: string): ExtensionView[] {
     open: folded('now', true),
     badges: count(worktrees.length),
     children: [
-      ...(worktrees.length ? shownRows(worktrees, 'now', input) : [{ type: 'text' as const, text: 'No worktree has changes right now.', tone: 'muted' as const, small: true }]),
+      ...(worktrees.length ? shownRows(worktrees, 'now', input) : [{ type: 'text' as const, text: 'No changes right now.', tone: 'muted' as const, small: true }]),
       ...(searching ? [] : unread),
     ],
   })
@@ -282,7 +332,7 @@ export function tabView(input: TabInput, popup: string): ExtensionView[] {
     open: folded('prs', true),
     ...(fetched && { badges: count(prs.length) }),
     children: !fetched
-      ? [{ type: 'empty', text: 'Fetch to see this repo’s open pull requests. Nothing is asked of GitHub until you do.', action: { type: 'button', label: 'Fetch', action: { name: 'fetch' } } }]
+      ? [{ type: 'empty', text: 'Press Fetch above to see this repo’s open pull requests. Nothing is asked of GitHub until you do.' }]
       : [
           ...(asOf && !searching ? [{ type: 'text' as const, text: asOf, tone: 'muted' as const, small: true }] : []),
           ...(prs.length ? shownRows(prs, 'prs', input) : [{ type: 'text' as const, text: 'No open pull requests.', tone: 'muted' as const, small: true }]),
@@ -303,8 +353,8 @@ export function tabView(input: TabInput, popup: string): ExtensionView[] {
         {
           type: 'text',
           text: pushed
-            ? `${plural(onlyHere, 'branch')} only on this Mac, and ${pushed} on GitHub with no pull request. Newest first.`
-            : `${onlyHere === 1 ? 'A branch' : 'Branches'} only on this Mac, never pushed. Newest first.`,
+            ? `${plural(onlyHere, 'branch')} only on this computer, and ${pushed} on GitHub with no pull request. Newest first.`
+            : `${onlyHere === 1 ? 'A branch' : 'Branches'} only on this computer, never pushed. Newest first.`,
           tone: 'muted',
           small: true,
         },

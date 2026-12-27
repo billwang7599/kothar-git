@@ -8,6 +8,10 @@ type Run = ExtensionHost['run']
 // Lines of context git gives each diff, so the view can fold long unchanged runs and open them in place.
 export const DIFF_CONTEXT = 25
 
+// Before every git command whose diffs are read by file: names as they are, in any language, not as \303\251 (git's
+// default), and with git's usual a/ and b/ before them whatever the user's own config says.
+export const PLAIN_NAMES = ['-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false']
+
 export const VIEWED_FILE = 'review-viewed.json'
 
 const LOCK_FILES = new Set([

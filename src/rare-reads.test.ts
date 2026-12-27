@@ -50,7 +50,7 @@ describe('the reads that rarely change', () => {
     const { run, calls } = counting()
     const rare: RareCache = new Map()
     const first = await repoState(run, { folder: dir, path: dir }, undefined, { rare })
-    expect(rareCalls(calls).length).toBeGreaterThanOrEqual(4)
+    expect(rareCalls(calls).length).toBeGreaterThanOrEqual(3)
     calls.length = 0
     writeFileSync(join(dir, 'a.txt'), 'one\ntwo\n')
     const second = await repoState(run, { folder: dir, path: dir }, undefined, { rare })
@@ -61,7 +61,7 @@ describe('the reads that rarely change', () => {
     expect(second.remote).toBe(first.remote)
   })
 
-  it('are read again once a remote is added, a commit made, or the branch switched', async () => {
+  it('are read again once a remote is added, and not for a switched branch, whose upstream the status tells', async () => {
     const dir = repo()
     const { run, calls } = counting()
     const rare: RareCache = new Map()
@@ -78,7 +78,7 @@ describe('the reads that rarely change', () => {
     const feature = await repoState(run, { folder: dir, path: dir }, undefined, { rare })
     expect(feature.branch).toBe('feature')
     expect(feature.upstream).toBeUndefined()
-    expect(rareCalls(calls).length).toBeGreaterThan(0)
+    expect(rareCalls(calls)).toEqual([])
   })
 
   it('see an empty repo get its first commit', async () => {
@@ -87,7 +87,7 @@ describe('the reads that rarely change', () => {
     const { run } = counting()
     const rare: RareCache = new Map()
     writeFileSync(join(dir, 'a.txt'), 'one\n')
-    expect((await repoState(run, { folder: dir, path: dir }, undefined, { rare })).uncommitted).toEqual([{ path: 'a.txt', untracked: true, seen: expect.any(String) }])
+    expect((await repoState(run, { folder: dir, path: dir }, undefined, { rare })).uncommitted).toEqual([{ path: 'a.txt', untracked: true, added: 1, removed: 0, seen: expect.any(String) }])
     sh(dir, 'add', '.')
     sh(dir, 'commit', '-q', '-m', 'first')
     writeFileSync(join(dir, 'a.txt'), 'one\ntwo\n')

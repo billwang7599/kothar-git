@@ -11,13 +11,14 @@ import type { ChatDetail, ExtensionAction, ExtensionHost, ExtensionListItem, Ext
 import { belowOf, splitDiff, type Commit, type createBranchReads } from './branch-reads.ts'
 import type { BranchPr } from './gh-extras.ts'
 import { unchangedFileView, type LinkedFile } from './file-links.ts'
-import { blobDiff, DIFF_CONTEXT, fingerprints, generatedKind, keepBlob, loadReadAt, loadViewed, saveReadAt, saveViewed, viewKey } from './less-noise.ts'
+import { blobDiff, DIFF_CONTEXT, fingerprints, generatedKind, keepBlob, loadReadAt, loadViewed, PLAIN_NAMES, saveReadAt, saveViewed, viewKey } from './less-noise.ts'
 import type { FileChange } from './numstat.ts'
 import { diffOf, errorText, FILES_MAX, git, tryGit, type RepoState, type Target } from './repo-state.ts'
 import { anchorOf, commentIdAt, diffRows, lineLabel, loadComments, reviewMessage, saveComments, SENT_FILE, viewComments, type Group, type ReviewComment, type ReviewTarget } from './review.ts'
 import { stoppedNotice } from './stopped.ts'
 import type { Branch, RepoStacks } from './stacks.ts'
-import { ago, commentsOn, type ItemRef, plural, refOf, sameRef, worktreeSize, worktreeTitle } from './viewer-tab.ts'
+import { placeComments, repoNow, type Waiting } from './waiting.ts'
+import { ago, commentRow, commentsOn, DELETE_LISTED, inPlace, type ItemRef, plural, refOf, sameRef, worktreeSize, worktreeTitle } from './viewer-tab.ts'
 
 type Run = ExtensionHost['run']
 
@@ -25,6 +26,9 @@ type Run = ExtensionHost['run']
 // most DIFF_MAX_LINES before its own Show more.
 export const LINE_BUDGET = 6000
 const DIFF_MAX_LINES = 800
+// New files' diffs kept, the latest asked for, and how long each may be.
+const NEW_DIFFS_MAX = 1000
+const NEW_DIFF_CHARS = 200_000
 
 // A file's place in the review: its group (a worktree's uncommitted or committed change; a branch's are committed)
 // and its path. Its section, fold and Read tick are keyed by it.
@@ -71,13 +75,19 @@ type Model = {
 }
 
 // What a chat's review has open: the item, Changes or Commits, the commit picked, the user's folds, the file to
-// scroll to, and the files changed since read that the user asked to see whole.
-type Open = { ref: ItemRef; view: 'changes' | 'commits'; commit?: string; folds: Map<string, boolean>; goTo?: { file: string; key: string }; whole: Set<string> }
+// scroll to, the files changed since read that the user asked to see whole, and how many times Show more was pressed.
+type Open = { ref: ItemRef; view: 'changes' | 'commits'; commit?: string; folds: Map<string, boolean>; goTo?: { file: string; key: string }; whole: Set<string>; pages: number }
 
 // A diff the review drew, by a fingerprint of what it was about and its exact text: a comment written on it lands on
 // the lines the user saw, even if the files changed since.
 type Shown = { ref: ItemRef; group: Group; file: string; text: string; commit?: string; tip?: string }
-const SHOWN_MAX = 400
+// The diffs a comment can still land on, per chat: every one of the review as last drawn, however many files it has, and
+// the latest OLDER_MAX it drew before that (a diff that changed while the user typed, a review just left). Only the
+// OPEN_CHATS chats drawn last keep a whole review; the others keep OLDER_MAX of it.
+type Drawn = { open: Map<string, Shown>; older: Map<string, Shown> }
+export const OLDER_MAX = 400
+const OPEN_CHATS = 8
+const newest = (map: Map<string, Shown>, max: number) => (map.size > max ? new Map([...map].slice(-max)) : map)
 
 export const BRANCH_READ_FILE = 'branch-viewed.json'
 // A branch file's Read tick: a fingerprint of its diff when read, and the blob it was read at (from the diff's index
@@ -105,7 +115,10 @@ function loadJson(storage: ExtensionStorage, name: string): Record<string, strin
 const saveJson = (storage: ExtensionStorage, name: string, value: Record<string, string>) =>
   Object.keys(value).length ? storage.write(name, `${JSON.stringify(value, null, 2)}\n`) : storage.remove(name)
 
-const countsOf = (f: FileChange) => (f.binary ? 'binary' : f.untracked && f.added === undefined ? 'new' : f.whitespace ? 'whitespace only' : `+${f.added ?? 0} −${f.removed ?? 0}`)
+// A waiting comment as a row of its own, where no diff shows it.
+const commentItem = (c: Waiting) => commentRow(c, c.gone || c.movedFrom ? `${lineLabel(c)} · ${c.where}` : lineLabel(c))
+
+const countsOf = (f: FileChange) => (f.binary ? (f.untracked ? 'new · binary' : 'binary') : f.untracked ? (f.added === undefined ? 'new' : `new · +${f.added}`) : f.whitespace ? 'whitespace only' : `+${f.added ?? 0} −${f.removed ?? 0}`)
 const fileLabel = (f: FileChange) => (f.from ? `${f.from} → ${f.path}` : f.path)
 
 export type ReviewDeps = {
@@ -129,9 +142,11 @@ export type ReviewDeps = {
 export function createViewerReview(deps: ReviewDeps) {
   const { branchReads, storageOf } = deps
   const opened = new Map<string, Open>()
-  const shown = new Map<string, Map<string, Shown>>()
+  const shown = new Map<string, Drawn>()
   // Comments deleted lately, with where they stood, so Undo can put one back.
   const removed = new Map<string, { comment: ReviewComment; index: number }>()
+  // Per space, the comment last deleted from a list (not under its lines, where the window offers Undo itself).
+  const deleted = new Map<string, string>()
   // Per space, the last send, said in the tab and the review until the next comment.
   const sentAt = new Map<string, { count: number; at: number }>()
   // Per chat, a file a link opened that has no changes: shown as it is.
@@ -142,28 +157,62 @@ export function createViewerReview(deps: ReviewDeps) {
   let links = 0
 
   const spaceOf = (host: ExtensionHost, chatId: string) => host.space(chatId)?.id
-  // Comments waiting to be sent: those on the space's worktrees and repos (a removed worktree's stay out of the count).
-  const waiting = (host: ExtensionHost, chatId: string) => {
+  // Comments waiting to be sent: every one saved in the space, each where it belongs now (waiting.ts). A subagent with a
+  // worktree of its own has only that worktree's.
+  const waiting = (host: ExtensionHost, chatId: string): Waiting[] => {
+    const space = host.space(chatId)
     const storage = storageOf(host, chatId)
-    if (!storage) return []
-    const paths = new Set(deps.targets(host, chatId).map((t) => t.path))
-    return loadComments(storage).filter((c) => paths.has(c.path))
+    if (!space || !storage) return []
+    const saved = loadComments(storage)
+    if (!saved.length) return []
+    const targets = deps.targets(host, chatId)
+    const placed = placeComments(saved, targets, space)
+    const own = (space.workerCheckouts ?? []).some((w) => w.worker === chatId && targets.some((t) => t.path === w.path))
+    return own ? placed.filter((c) => targets.some((t) => t.path === c.path)) : placed
   }
-  const remember = (chatId: string, s: Shown) => {
+  // "Comment deleted" with Undo, after one was deleted from a list.
+  const undoNotice = (host: ExtensionHost, chatId: string): ExtensionView[] => {
+    const space = spaceOf(host, chatId)
+    const gone = removed.get((space && deleted.get(space)) ?? '')
+    if (!gone) return []
+    return [{ type: 'notice', tone: 'info', text: 'Comment deleted.', buttons: [{ type: 'button', label: 'Undo', variant: 'normal', action: { name: 'comment', value: { id: gone.comment.id, text: gone.comment.text } } }] }]
+  }
+  const remember = (drawn: Map<string, Shown>, s: Shown) => {
     const fp = diffFingerprint(`${JSON.stringify(s.ref)}\n${s.group}\n${s.file}\n${s.commit ?? ''}\n${s.text}`)
-    const map = shown.get(chatId) ?? new Map<string, Shown>()
-    shown.set(chatId, map)
-    map.delete(fp)
-    map.set(fp, s)
-    if (map.size > SHOWN_MAX) map.delete(map.keys().next().value!)
+    drawn.set(fp, s)
     return fp
+  }
+  const shownAs = (chatId: string, fp: string | undefined) => {
+    const kept = fp ? shown.get(chatId) : undefined
+    return kept?.open.get(fp!) ?? kept?.older.get(fp!)
+  }
+  // A review was drawn: its diffs are the open ones now, and those only the last draw had are older.
+  const keepDrawn = (chatId: string, drawn: Map<string, Shown>) => {
+    const was = shown.get(chatId)
+    const older = new Map([...(was?.older ?? []), ...(was?.open ?? [])].filter(([fp]) => !drawn.has(fp)))
+    shown.delete(chatId)
+    shown.set(chatId, { open: drawn, older: newest(older, OLDER_MAX) })
+    const idle = [...shown.keys()].slice(0, -OPEN_CHATS)
+    for (const id of idle) shown.set(id, { open: newest(shown.get(id)!.open, OLDER_MAX), older: new Map() })
+  }
+
+  // A new file's diff takes a git process of its own: kept until the file's size or time changes, so a redraw of a
+  // review with hundreds of new files starts none.
+  const newFileDiffs = new Map<string, string>()
+  const newFileDiff = async (run: Run, state: RepoState, file: FileChange, whitespace: boolean) => {
+    const key = `${state.target.path}\n${file.path}\n${file.seen}\n${whitespace}`
+    const text = newFileDiffs.get(key) ?? (await diffOf(run, state, 'uncommitted', file.path, whitespace))
+    newFileDiffs.delete(key)
+    if (text.length <= NEW_DIFF_CHARS) newFileDiffs.set(key, text)
+    if (newFileDiffs.size > NEW_DIFFS_MAX) newFileDiffs.delete(newFileDiffs.keys().next().value!)
+    return text
   }
 
   // Every listed file's diff of a worktree, by file key: its committed work from where it starts (kept, as commits
   // never change), and what isn't committed yet against HEAD, new files included.
   const worktreeDiffs = async (run: Run, state: RepoState, rows: FileRow[], whitespace: boolean) => {
     const { path } = state.target
-    const flags = ['-c', 'core.quotePath=false', 'diff', `-U${DIFF_CONTEXT}`, ...(whitespace ? ['-w'] : []), '--find-renames']
+    const flags = [...PLAIN_NAMES, 'diff', `-U${DIFF_CONTEXT}`, ...(whitespace ? ['-w'] : []), '--find-renames']
     try {
       const diffs = new Map<string, string>()
       if (rows.some((r) => r.group === 'committed') && state.forkPoint && state.head) {
@@ -183,7 +232,7 @@ export function createViewerReview(deps: ReviewDeps) {
         rows
           .filter((r) => r.file.untracked)
           .map(async (r) => {
-            const text = await diffOf(run, state, 'uncommitted', r.file.path, whitespace).catch(() => undefined)
+            const text = await newFileDiff(run, state, r.file, whitespace).catch(() => undefined)
             if (text) diffs.set(r.key, text)
           }),
       )
@@ -225,10 +274,12 @@ export function createViewerReview(deps: ReviewDeps) {
     if (!state) return { type: 'empty', title: 'This worktree is gone', text: 'It was removed since. The Git tab shows what’s there now.' }
     const { target } = state
     const whitespace = deps.hidesWhitespace(host, chat.id)
-    const rows: FileRow[] = [
-      ...state.uncommitted.slice(0, FILES_MAX).map((file) => ({ group: 'uncommitted' as const, file })),
-      ...state.committed.slice(0, FILES_MAX).map((file) => ({ group: 'committed' as const, file })),
-    ]
+    // The first files of each group, and past them the one asked for and any with a comment waiting.
+    const limit = FILES_MAX * (1 + open.pages)
+    const wanted = new Set(commentsOn(waiting(host, chat.id), ref).map((c) => fileKeyOf(c.group, c.file)))
+    if (open.goTo) wanted.add(open.goTo.file)
+    const listed = (group: Group) => state[group].filter((f, i) => i < limit || wanted.has(fileKeyOf(group, f.path))).map((file) => ({ group, file }))
+    const rows: FileRow[] = [...listed('uncommitted'), ...listed('committed')]
       .sort((a, b) => a.file.path.localeCompare(b.file.path) || (a.group === 'uncommitted' ? -1 : 1))
       .map(({ group, file }) => ({ key: fileKeyOf(group, file.path), group, file, read: !!file.viewed, ...(file.readAt && { readAt: file.readAt }), loose: group === 'uncommitted' && state.committed.length > 0 }))
     const own = state.forkPoint && state.head && state.committed.length ? await branchReads.reads(host.run, ref.path, state.forkPoint, state.head).catch(() => undefined) : undefined
@@ -248,13 +299,15 @@ export function createViewerReview(deps: ReviewDeps) {
     const base = (state.base ?? 'main').replace(/^(refs\/)?(remotes\/)?origin\//, '')
     const who = target.stands
       ? `A subagent’s worktree. ${target.stands === 'working' ? 'The subagent is still working, so this changes as it goes.' : target.stands === 'review' ? 'The subagent is done and waiting for you.' : 'The subagent is done; its work was kept for later.'}`
-      : 'This space’s own worktree.'
+      : inPlace(target)
+        ? 'Your own folder: the chat works right in it.'
+        : 'This space’s own worktree.'
     const onGitHub = !state.remote
-      ? 'Only on this Mac (the repo has no remote).'
+      ? 'Only on this computer (the repo has no remote).'
       : loose && !state.committed.length
-        ? 'Nothing committed yet: only on this Mac.'
+        ? 'Nothing committed yet: only on this computer.'
         : !state.upstream || state.ahead
-          ? `${loose ? 'Partly committed; ' : ''}not pushed: only on this Mac.`
+          ? `${loose ? 'Partly committed; ' : ''}not pushed: only on this computer.`
           : `Its commits are on GitHub${loose ? `; ${plural(loose, 'file')} not committed yet` : ''}.`
     const commitCount = (own?.commits.length ?? 0) + (own?.more ?? 0)
     const stopped = stoppedNotice(state.stopped, state.branch)
@@ -270,7 +323,7 @@ export function createViewerReview(deps: ReviewDeps) {
       ...(state.branch && state.branch !== 'HEAD' && { branch: state.branch }),
       notices: [...(state.error ? [{ type: 'notice' as const, tone: 'error' as const, text: state.error }] : []), ...stopped],
       rows,
-      more: Math.max(0, state.uncommitted.length - FILES_MAX) + Math.max(0, state.committed.length - FILES_MAX),
+      more: state.uncommitted.length + state.committed.length - rows.length,
       diffs,
       since,
       lost,
@@ -300,7 +353,7 @@ export function createViewerReview(deps: ReviewDeps) {
     const b = stacks.byName.get(ref.branch)
     if (!b) {
       return pr
-        ? { type: 'empty', title: pr.title || `Pull request #${pr.number}`, text: `Its branch, ${ref.branch}, isn’t on this Mac yet. Fetch in the Git tab, then open it again.` }
+        ? { type: 'empty', title: pr.title || `Pull request #${pr.number}`, text: `Its branch, ${ref.branch}, isn’t on this computer yet. Fetch in the Git tab, then open it again.` }
         : { type: 'empty', title: 'This branch is gone', text: `${ref.branch} was deleted or merged since. The Git tab shows what’s there now.` }
     }
     const whitespace = deps.hidesWhitespace(host, chat.id)
@@ -312,10 +365,10 @@ export function createViewerReview(deps: ReviewDeps) {
     const what = pr
       ? `Pull request #${pr.number}, open on GitHub${b.local && b.ahead ? `, with ${plural(b.ahead, 'newer commit')} here not pushed yet` : ''}.${pr.checks === 'failing' ? ' Its checks are failing.' : ''}`
       : b.noRemote
-        ? 'A branch only on this Mac (the repo has no remote).'
+        ? 'A branch only on this computer (the repo has no remote).'
         : b.pushed
           ? `A branch on GitHub with no pull request${b.ahead ? `, with ${plural(b.ahead, 'newer commit')} here not pushed yet` : ''}.`
-          : 'A branch only on this Mac, never pushed.'
+          : 'A branch only on this computer, never pushed.'
     const own = pr ? 'this pull request’s' : 'this branch’s'
     const below_ = depth === 1 ? 'the one below it' : `the ${depth} below it`
     const compared = b.merged
@@ -381,7 +434,7 @@ export function createViewerReview(deps: ReviewDeps) {
   const isOpen = (r: FileRow, open: Open) => open.folds.get(r.key) ?? (!r.read && !r.file.generated)
 
   // A file's section: its name, its marks, its Read tick, and its diff with the comments on it.
-  const fileSection = (chatId: string, m: Model, open: Open, r: FileRow, comments: ReviewComment[], budget: { left: number }): ExtensionView => {
+  const fileSection = (chatId: string, m: Model, open: Open, r: FileRow, comments: ReviewComment[], budget: { left: number }, drawing: Map<string, Shown>): ExtensionView => {
     const diffs = m.diffs && !('error' in m.diffs) ? m.diffs : undefined
     const text = diffs?.get(r.key)
     const lines = text ? text.split('\n').length : 0
@@ -395,7 +448,7 @@ export function createViewerReview(deps: ReviewDeps) {
     else if (!drawn) children = [{ type: 'text', text: 'Opens when you unfold it.', tone: 'faint', small: true }]
     else if (!text.includes('\n@@')) children = [{ type: 'empty', text: r.file.binary ? 'A binary file: no lines to show.' : 'Only its name or mode changed.' }]
     else {
-      const fp = remember(chatId, { ref: m.ref, group: r.group, file: r.file.path, text, ...(m.tip && { tip: m.tip }) })
+      const fp = remember(drawing, { ref: m.ref, group: r.group, file: r.file.path, text, ...(m.tip && { tip: m.tip }) })
       // A file link to this file, at its line.
       const link = m.ref.kind === 'worktree' ? linked.get(chatId) : undefined
       const sinceLine: ExtensionView[] =
@@ -448,23 +501,45 @@ export function createViewerReview(deps: ReviewDeps) {
     }
   }
 
-  // Comments whose lines aren't in the changes any more (the file went back, or the lines moved out): listed, so the
-  // count above never counts something the user can't see.
-  const orphans = (m: Model, comments: ReviewComment[]): ExtensionView[] => {
+  // Comments no diff here can show (the file went back, its commit was amended away, or its lines are hidden): listed,
+  // so the count beside the files never counts something the user can't see.
+  const orphans = (m: Model, comments: Waiting[]): ExtensionView[] => {
     const files = new Set(m.rows.map((r) => r.key))
-    const lost = comments.filter((c) => !c.commit && !files.has(fileKeyOf(c.group, c.file)))
+    const commits = new Set(m.commits.map((c) => c.sha))
+    const diffs = m.diffs && !('error' in m.diffs) ? m.diffs : undefined
+    const drawn = (key: string) => files.has(key) && (!diffs || !!diffs.get(key)?.includes('\n@@'))
+    const lost = comments.filter((c) => (c.commit ? !commits.has(c.commit) : !drawn(fileKeyOf(c.group, c.file))))
     if (!lost.length) return []
     return [
       { type: 'text', text: `${plural(lost.length, 'comment')} on lines no longer in these changes. They still go with the rest.`, tone: 'muted', small: true },
       {
         type: 'list',
         label: 'Comments on lines no longer shown',
-        items: lost.map((c) => ({ key: c.id, label: c.text, wrap: true, description: lineLabel(c), button: { label: 'Delete', action: { name: 'uncomment', value: c.id }, icon: 'trash' } })),
+        items: lost.map(commentItem),
       },
     ]
   }
 
-  const commitsBody = async (host: ExtensionHost, chatId: string, m: Model, open: Open, comments: ReviewComment[]): Promise<ExtensionView[]> => {
+  // What the review of a worktree or branch that's gone says, with the comments still waiting on it.
+  const goneView = (host: ExtensionHost, chatId: string, says: ExtensionView, ref: ItemRef): ExtensionView => {
+    const all = waiting(host, chatId)
+    const here = commentsOn(all, ref)
+    const undo = undoNotice(host, chatId)
+    if (!here.length) return undo.length ? { type: 'stack', gap: 'normal', children: [...undo, says] } : says
+    return {
+      type: 'stack',
+      gap: 'normal',
+      children: [
+        says,
+        ...undo,
+        { type: 'heading', text: `${plural(here.length, 'comment')} written here, still waiting` },
+        { type: 'list', label: 'Comments written here', items: here.map(commentItem) },
+        { type: 'row', justify: 'start', children: [{ type: 'button', label: `Send ${plural(all.length, 'comment')}`, variant: 'primary', action: { name: 'send' }, hint: 'In one message to the space’s agent' }] },
+      ],
+    }
+  }
+
+  const commitsBody = async (host: ExtensionHost, chatId: string, m: Model, open: Open, comments: ReviewComment[], drawing: Map<string, Shown>): Promise<ExtensionView[]> => {
     if (!m.commits.length) return [{ type: 'empty', text: 'No commits of its own yet.' }]
     const sha = m.commits.find((c) => c.sha === open.commit)?.sha ?? m.commits[0]!.sha
     const whitespace = deps.hidesWhitespace(host, chatId)
@@ -476,7 +551,7 @@ export function createViewerReview(deps: ReviewDeps) {
           ? [{ type: 'empty', text: 'This commit changes no lines.' }]
           : [...splitDiff(diff)].map(([path, text]): ExtensionView => {
               const mine = comments.filter((c) => c.commit === sha && c.file === path)
-              const fp = remember(chatId, { ref: m.ref, group: 'committed', file: path, text, commit: sha, ...(m.tip && { tip: m.tip }) })
+              const fp = remember(drawing, { ref: m.ref, group: 'committed', file: path, text, commit: sha, ...(m.tip && { tip: m.tip }) })
               return {
                 type: 'section',
                 title: path,
@@ -556,10 +631,13 @@ export function createViewerReview(deps: ReviewDeps) {
       type: 'stack',
       gap: 'normal',
       children: [
+        ...undoNotice(host, chatId),
         ...comments,
-        { type: 'row', justify: 'between', children: [{ type: 'text', text: m.rows.length ? `${plural(m.rows.length, 'file')} · ${read} read` : 'No files changed', tone: 'muted', small: true }, menu] },
+        { type: 'row', justify: 'between', children: [{ type: 'text', text: m.rows.length ? `${plural(m.rows.length + m.more, 'file')} · ${read} read` : 'No files changed', tone: 'muted', small: true }, menu] },
         ...(files.length ? [{ type: 'list' as const, label: 'Files changed', items: files }] : []),
-        ...(m.more ? [{ type: 'text' as const, text: `and ${plural(m.more, 'more file')} not listed`, tone: 'muted' as const, small: true }] : []),
+        ...(m.more
+          ? [{ type: 'row' as const, justify: 'start' as const, children: [{ type: 'button' as const, label: `Show ${Math.min(FILES_MAX, m.more)} more of ${m.more}`, variant: 'ghost' as const, action: { name: 'more-files' } }] }]
+          : []),
       ],
     }
   }
@@ -573,9 +651,14 @@ export function createViewerReview(deps: ReviewDeps) {
       const targets = deps.targets(host, chat.id)
       const moved = !targets.some((t) => t.path === path) && targets.find((t) => t.folder === path && t.checkout)
       if (moved) open.ref = { kind: 'worktree', path: moved.path }
+    } else {
+      // A branch is read from the space's own copy of its repo, wherever that is now.
+      const space = host.space(chat.id)
+      const repo = space && repoNow(open.ref.repo, deps.targets(host, chat.id), space)
+      if (repo) open.ref = { ...open.ref, repo: repo.path }
     }
     const model = open.ref.kind === 'worktree' ? await worktreeModel(host, chat, open.ref, open) : await branchModel(host, chat, open.ref, open)
-    if (!('ref' in model)) return model
+    if (!('ref' in model)) return goneView(host, chat.id, model, open.ref)
     const m = model
     lastRows.set(chat.id, m.rows)
     const all = waiting(host, chat.id)
@@ -596,36 +679,37 @@ export function createViewerReview(deps: ReviewDeps) {
     ]
     const commits = m.commits.length + m.moreCommits
     const tabs: ExtensionView[] = commits
-      ? [{ type: 'segmented', label: 'Show', value: open.view, action: 'view', options: [{ value: 'changes', label: `All changes · ${plural(m.rows.length, 'file')}` }, { value: 'commits', label: `By commit · ${commits}` }] }]
+      ? [{ type: 'segmented', label: 'Show', value: open.view, action: 'view', options: [{ value: 'changes', label: `All changes · ${plural(m.rows.length + m.more, 'file')}` }, { value: 'commits', label: `By commit · ${commits}` }] }]
       : []
     let body: ExtensionView[]
-    if (open.view === 'commits' && commits) body = await commitsBody(host, chat.id, m, open, here)
+    const drawing = new Map<string, Shown>()
+    if (open.view === 'commits' && commits) body = await commitsBody(host, chat.id, m, open, here, drawing)
     else if (m.diffs && 'error' in m.diffs) body = [{ type: 'text', text: `Couldn’t read the changes: ${m.diffs.error}`, tone: 'error', small: true }]
     else if (!m.rows.length) body = [{ type: 'empty', text: m.empty }]
     else {
       const anyOpen = m.rows.some((r) => isOpen(r, open))
       const budget = { left: LINE_BUDGET }
       body = [
-        ...orphans(m, here),
         {
           type: 'row',
           justify: 'between',
           children: [
-            { type: 'text', text: `${m.rows.filter((r) => r.read).length} of ${plural(m.rows.length, 'file')} read`, tone: 'muted', small: true },
+            { type: 'text', text: `${m.rows.filter((r) => r.read).length} of ${plural(m.rows.length + m.more, 'file')} read`, tone: 'muted', small: true },
             { type: 'button', label: anyOpen ? 'Collapse all' : 'Expand all', icon: anyOpen ? 'collapse' : 'expand', variant: 'ghost', action: { name: 'fold-all', value: anyOpen } },
           ],
         },
-        ...m.rows.map((r) => fileSection(chat.id, m, open, r, here, budget)),
+        ...m.rows.map((r) => fileSection(chat.id, m, open, r, here, budget, drawing)),
       ]
     }
-    return { type: 'split', open: true, side: sideOf(host, chat.id, m, all, here), main: { type: 'stack', gap: 'normal', children: [...head, ...tabs, ...body] } }
+    keepDrawn(chat.id, drawing)
+    return { type: 'split', open: true, side: sideOf(host, chat.id, m, all, here), main: { type: 'stack', gap: 'normal', children: [...head, ...tabs, ...orphans(m, here), ...body] } }
   }
 
   // Opens an item, on its changes, scrolled to a file if given.
   const openItem = (chatId: string, ref: ItemRef, file?: string) => {
     const was = opened.get(chatId)
     const same = sameRef(was?.ref, ref)
-    const next: Open = same && was ? { ...was, view: file ? 'changes' : was.view } : { ref, view: 'changes', folds: new Map(), whole: new Set() }
+    const next: Open = same && was ? { ...was, view: file ? 'changes' : was.view } : { ref, view: 'changes', folds: new Map(), whole: new Set(), pages: 0 }
     linked.delete(chatId)
     if (file) {
       next.goTo = { file, key: `${file}\n${++goTos}` }
@@ -642,15 +726,17 @@ export function createViewerReview(deps: ReviewDeps) {
     if (!space || !storage) return
     const sending = waiting(host, chatId)
     if (!sending.length) return
+    const ids = new Set(sending.map((c) => c.id))
+    const saved = loadComments(storage)
     const workers = space.workerCheckouts ?? []
     const targets: ReviewTarget[] = deps.targets(host, chatId).map((t) => {
       const worker = workers.find((w) => w.path === t.path)
       return { path: t.path, repo: basename(t.folder), ...(t.checkout?.branch && !worker && { branch: t.checkout.branch }), ...(worker && { worker: worker.name, branch: worker.branch }) }
     })
     host.send(space.id, reviewMessage(sending, targets))
-    storage.append(SENT_FILE, `${JSON.stringify({ at: host.now().toISOString(), comments: sending })}\n`)
-    const sent = new Set(sending.map((c) => c.id))
-    saveComments(storage, loadComments(storage).filter((c) => !sent.has(c.id)))
+    storage.append(SENT_FILE, `${JSON.stringify({ at: host.now().toISOString(), comments: saved.filter((c) => ids.has(c.id)) })}\n`)
+    saveComments(storage, saved.filter((c) => !ids.has(c.id)))
+    deleted.delete(space.id)
     sentAt.set(space.id, { count: sending.length, at: deps.now() })
     deps.redrawSpace(host, chatId)
   }
@@ -729,13 +815,15 @@ export function createViewerReview(deps: ReviewDeps) {
         } else return
       } else {
         // On the very diff the user saw: its lines by their numbers in the files, with the lines quoted.
-        const s = fp ? shown.get(chat.id)?.get(fp) : undefined
+        const s = shownAs(chat.id, fp)
         if (!s) throw new Error('That diff isn’t open any more. Your comment wasn’t saved; open the file again and write it there.')
         const lines = anchorOf(diffRows(s.text), Number(value.start), Number(value.end))
         if (!lines) throw new Error('Those lines can’t take a comment')
+        const path = s.ref.kind === 'worktree' ? s.ref.path : s.ref.repo
+        const target = deps.targets(host, chat.id).find((t) => t.path === path)
         comments.push({
           id: commentIdAt(host.now()),
-          path: s.ref.kind === 'worktree' ? s.ref.path : s.ref.repo,
+          path,
           group: s.group,
           file: s.file,
           ...lines,
@@ -743,15 +831,18 @@ export function createViewerReview(deps: ReviewDeps) {
           at: host.now().toISOString(),
           ...(s.ref.kind === 'branch' && { branch: s.ref.branch, ...(s.tip && { tip: s.tip }) }),
           ...(s.commit && { commit: s.commit }),
+          ...(target && target.folder !== path && { folder: target.folder }),
+          ...(target?.label && { worker: target.label }),
         })
       }
       saveComments(storage, comments)
       const space = spaceOf(host, chat.id)
       if (space) sentAt.delete(space)
+      if (space) deleted.delete(space)
       deps.redrawSpace(host, chat.id)
       return
     }
-    if (name === 'uncomment') {
+    if (name === 'uncomment' || name === DELETE_LISTED) {
       if (!storage) return
       const comments = loadComments(storage)
       const index = comments.findIndex((c) => c.id === action.value)
@@ -759,12 +850,15 @@ export function createViewerReview(deps: ReviewDeps) {
       removed.set(comments[index]!.id, { comment: comments[index]!, index })
       if (removed.size > 20) removed.delete(removed.keys().next().value!)
       saveComments(storage, comments.filter((_, i) => i !== index))
+      const space = spaceOf(host, chat.id)
+      if (space && name === DELETE_LISTED) deleted.set(space, comments[index]!.id)
+      else if (space) deleted.delete(space)
       deps.redrawSpace(host, chat.id)
       return
     }
     if (name === 'viewed') {
       // The section's tick (the file's key as value) or V in a diff (the diff's fingerprint in the name).
-      const s = fp ? shown.get(chat.id)?.get(fp) : undefined
+      const s = shownAs(chat.id, fp)
       const ref = s?.ref ?? open?.ref
       const key = s ? fileKeyOf(s.group, s.file) : typeof action.value === 'string' ? action.value : undefined
       if (!ref || !key || s?.commit) return
@@ -773,7 +867,7 @@ export function createViewerReview(deps: ReviewDeps) {
       return
     }
     if (name === 'edit') {
-      const s = fp ? shown.get(chat.id)?.get(fp) : undefined
+      const s = shownAs(chat.id, fp)
       const v = (action.value ?? {}) as { line?: unknown; path?: unknown; file?: unknown }
       const line = Number(v.line)
       const where = s && s.ref.kind === 'worktree' ? join(s.ref.path, s.file) : typeof v.path === 'string' && typeof v.file === 'string' ? join(v.path, v.file) : undefined
@@ -798,6 +892,10 @@ export function createViewerReview(deps: ReviewDeps) {
     }
     if (name === 'commit' && typeof action.value === 'string') {
       open.commit = action.value
+      return redraw()
+    }
+    if (name === 'more-files') {
+      open.pages++
       return redraw()
     }
     if (name === 'fold') {
@@ -847,6 +945,7 @@ export function createViewerReview(deps: ReviewDeps) {
     onAction,
     sendAll,
     waiting,
+    undoNotice,
     sentOf: (host: ExtensionHost, chatId: string) => {
       const space = spaceOf(host, chatId)
       return space ? sentAt.get(space) : undefined

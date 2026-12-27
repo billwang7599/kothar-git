@@ -1,19 +1,20 @@
 // A cap on the git and gh processes the extension runs at once, across every space and tab. Kothar starts each one from
 // its main process, so a space with a hundred worktrees read all at once used to start hundreds together and hold the
-// whole app up while it did. Calls past the cap wait their turn, the most urgent first: what the user just clicked or
-// has open in a pop-out ('now'), then the tab ('soon'), then reads nobody is looking at ('later').
+// whole app up while it did. Calls past the cap wait their turn, the most urgent first: the files as a turn starts,
+// before its agent changes them ('first'), then what the user just clicked or has open in a pop-out ('now'), then the
+// tab ('soon'), then reads nobody is looking at ('later').
 import type { ExtensionHost } from '@kothar/extension-api'
 
 // Few enough that spawning never takes over the main thread, enough that one slow git (a big diff) doesn't hold the rest.
 export const AT_ONCE = 5
 
-export type Priority = 'now' | 'soon' | 'later'
-const ORDER: Priority[] = ['now', 'soon', 'later']
+export type Priority = 'first' | 'now' | 'soon' | 'later'
+const ORDER: Priority[] = ['first', 'now', 'soon', 'later']
 
 export function createGate(limit = AT_ONCE) {
   let running = 0
   let peak = 0
-  const queues: Record<Priority, (() => void)[]> = { now: [], soon: [], later: [] }
+  const queues: Record<Priority, (() => void)[]> = { first: [], now: [], soon: [], later: [] }
   const next = () => {
     while (running < limit) {
       const start = ORDER.map((p) => queues[p]).find((q) => q.length)?.shift()

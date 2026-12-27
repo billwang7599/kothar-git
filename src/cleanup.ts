@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Checkout, ExtensionHost, SpaceDetail } from '@kothar/extension-api'
 import { gitDirsOf } from './rare-reads.ts'
+import { READ_ENV } from './repo-state.ts'
 import { headBranchOf, mergeSignature, refSha, worktreesSignature } from './ref-files.ts'
 
 // Removing a space's checkout once its work is merged, and other worktrees an agent made in the space's work folder.
@@ -26,7 +27,7 @@ export type Cleanup =
   | { removed: false; why: string }
 
 async function git(run: Run, cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS) {
-  const result = await run('git', ['-C', cwd, ...args], { cwd, timeoutMs })
+  const result = await run('git', ['-C', cwd, ...args], { cwd, timeoutMs, env: READ_ENV })
   if (result.code !== 0) throw new Error(result.stderr.trim() || `git ${args[0]} failed`)
   return result.stdout.trim()
 }

@@ -10,6 +10,7 @@ import { startCore } from '@kothar/core/main'
 import type { ClientMessage, CoreMessage, Machine, SessionOptions } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { checksOf, createGitExtension, diffOf, LIVE_REFRESH_MS, noteText, parseNumstat, repoState, REVIEW, targetsOf, type RepoState } from './index.ts'
+import { shInTurn } from './review-kit.test-helper.ts'
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -24,8 +25,7 @@ function tempDir() {
 
 const until = (check: () => boolean) => waitUntil(check, { tries: 600 })
 
-const sh = (cwd: string, ...args: string[]) =>
-  execFileSync('git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' })
+const sh = shInTurn
 
 function repo() {
   const dir = tempDir()
@@ -172,16 +172,18 @@ describe('the Git tab', () => {
     const view = await t.panel(id)
     // One row, named for what it is, its size on the line under it; no file rows and no buttons in it.
     const rows = rowsIn(view)
-    expect(rows.map((r) => [r.label, r.description])).toEqual([['This space’s worktree', '1 file · +0 −1 · not committed']])
+    expect(rows.map((r) => [r.label, r.description])).toEqual([['Your folder', '1 file · +0 −1 · not committed']])
     expect(rows[0]).toMatchObject({ popup: REVIEW, action: { name: 'open', value: { kind: 'worktree', path: dir } } })
     // Pull requests waits for a Fetch, and says so.
     expect(sectionsIn(view).map((s) => s.title)).toEqual(['Changes being made now', 'Pull requests'])
-    expect(textOf(view)).toContain('Fetch to see this repo’s open pull requests. Nothing is asked of GitHub until you do.')
+    expect(textOf(view)).toContain('Press Fetch above to see this repo’s open pull requests. Nothing is asked of GitHub until you do.')
     // Fetch, then Read git again as an icon, sit on the tab's title line; nothing to stage, commit or push anywhere.
     expect(headerOf(view)).toEqual([
       expect.objectContaining({ label: 'Fetch', variant: 'ghost', action: { name: 'fetch' } }),
       expect.objectContaining({ label: 'Read git again', icon: 'refresh' }),
     ])
+    // One Fetch in the whole tab.
+    expect(buttonsIn(view)).not.toContain('Fetch')
     expect(buttonsIn(view).some((b) => /stage|commit|push|checks|try it|delete/i.test(b))).toBe(false)
   })
 
@@ -204,7 +206,7 @@ describe('the Git tab', () => {
     })
     const view = await t.panel(id)
     const [row] = rowsIn(view)
-    expect(row!.description).toBe('3 files · +2 −1 · partly committed')
+    expect(row!.description).toBe('3 files · +3 −1 · partly committed')
     await t.panel(id, { action: row!.action! })
     const review = await t.panel(id, undefined, REVIEW)
     expect(review.type).toBe('split')
@@ -551,7 +553,8 @@ describe("subagents' own checkouts", () => {
 
 describe('folders that are not repos', () => {
   const spaceOf = (detail: Partial<SpaceDetail>) => {
-    const host = { space: () => ({ id: 's1', name: 'App', folders: [], checkouts: [], ...detail }) } as unknown as ExtensionHost
+    const chatStorage = () => ({ read: () => undefined })
+    const host = { chatStorage, space: () => ({ id: 's1', name: 'App', folders: [], checkouts: [], ...detail }) } as unknown as ExtensionHost
     const panel = createGitExtension().panels!.find((p) => p.id === 'changes')!
     const shown = () => panel.shown!({ id: 's1', keepsContext: true } as ChatDetail, { host } as unknown as ExtensionContext)
     return { targets: () => targetsOf(host, 's1').map((t) => t.path), shown }
@@ -718,6 +721,32 @@ describe('review comments', () => {
     const after = await t.panel(id, undefined, REVIEW)
     expect(buttonsIn(after)).not.toContain('Send 2 comments')
     expect(textOf(after).some((x) => /^Sent 2 comments to the agent .*Its reply is in the chat\.$/.test(x))).toBe(true)
+  })
+})
+
+describe('comments written before the chat has its own worktree', () => {
+  it('are still counted, shown and sent once the first message moves the chat there', async () => {
+    const dir = repo()
+    writeFileSync(join(dir, 'a.txt'), 'one\nTWO\n')
+    const t = await start((cwd) => writeFileSync(join(cwd, 'c.txt'), 'agent\n'))
+    const id = t.create('Repo', [dir])
+    await t.panel(id, { action: { name: 'open', value: { kind: 'worktree', path: dir } } })
+    const diff = diffIn(await t.panel(id, undefined, REVIEW), 'a.txt')!
+    const at = diff.text.split('\n').indexOf('+TWO')
+    await t.panel(id, { action: { name: diff.comment!, value: { start: at, end: at, text: 'Keep it lower case' } } }, REVIEW)
+    await t.send(id)
+    const own = t.chat(id).worktrees![dir]!.path
+    expect(own).not.toBe(dir)
+    expect(headerOf(await t.panel(id))?.[0]).toMatchObject({ label: 'Send 1 comment' })
+    // The review followed the chat into its worktree, and lists the comment there.
+    const review = await t.panel(id, undefined, REVIEW)
+    expect(checkoutsIn(review)).toContainEqual(expect.objectContaining({ label: 'Keep it lower case', description: expect.stringContaining('Written in your folder') }))
+    const messages = () => t.chat(id).entries.flatMap((e) => (e.type === 'user.message' ? [e.text] : []))
+    await t.panel(id, { action: { name: 'send' } }, REVIEW)
+    await until(() => messages().length === 2)
+    expect(messages()[1]).toContain('Keep it lower case')
+    expect(messages()[1]).toContain(`at ${own}. These were written on ${dir}, before this space had its own worktree`)
+    expect(existsSync(join(t.garage, 'chats', id, 'review-comments.json'))).toBe(false)
   })
 })
 
