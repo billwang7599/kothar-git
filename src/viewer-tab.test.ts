@@ -5,7 +5,7 @@ import type { ExtensionListItem, ExtensionView } from '@kothar/extension-api'
 import type { BranchPr } from './gh-extras.ts'
 import type { RepoState } from './repo-state.ts'
 import type { Branch, RepoStacks } from './stacks.ts'
-import { PAGE, REVIEW, SEARCH_MAX, tabView, type RepoPart, type TabInput } from './viewer-tab.ts'
+import { ago, PAGE, REVIEW, SEARCH_MAX, tabView, type RepoPart, type TabInput } from './viewer-tab.ts'
 
 const NOW = 2_000_000_000_000
 const DAY = 86_400
@@ -42,6 +42,10 @@ const items = (view: ExtensionView): ExtensionListItem[] =>
 const labels = (view: ExtensionView) => items(view).map((i) => i.label)
 const allText = (views: ExtensionView[]) => JSON.stringify(views)
 
+it('never breaks a time over two lines', () => {
+  for (const ms of [60_000, 3 * 3_600_000, 4 * 86_400_000, 90 * 86_400_000]) expect(ago(NOW - ms, NOW)).toMatch(/^\d+\u00a0(min|h|days|months)\u00a0ago$/)
+})
+
 describe('the Git tab as one list', () => {
   it('names worktrees by their task, says whose they are and how far along, and opens each in the review', () => {
     const views = tabView(
@@ -74,15 +78,15 @@ describe('the Git tab as one list', () => {
     const prPart = section(views, 'Pull requests')
     expect(prPart.badges).toEqual([{ text: '2', tone: 'faint' }])
     expect(items(prPart).map((i) => [i.label, i.description, i.badges?.map((b) => b.text)])).toEqual([
-      ['Remember me', '#42 · Stacked on #41 · 3 days ago', ['checks failing']],
-      ['Add a sign-in page', '#41 · On main · 3 days ago', undefined],
+      ['Remember me', '#42 · Stacked on #41 · 3\u00a0days\u00a0ago', ['checks failing']],
+      ['Add a sign-in page', '#41 · Based on main · 3\u00a0days\u00a0ago', undefined],
     ])
-    expect(allText(views)).toContain('Open on GitHub as of your last Fetch, 4 min ago. Newest first.')
+    expect(allText(views)).toContain('Open on GitHub as of your last Fetch, 4\u00a0min\u00a0ago. Newest first.')
     // Branches with no pull request: their own part, folded, counted apart, never in the pull requests' count.
     const local = section(views, 'Not on GitHub yet')
     expect(local).toMatchObject({ open: false, badges: [{ text: '2', tone: 'faint' }] })
     expect(labels(local).sort()).toEqual(['Work on spike', 'Work on try/x'])
-    expect(items(local)[0]!.description).toMatch(/^Only on this computer · On main · 1 commit · /)
+    expect(items(local)[0]!.description).toMatch(/^Only on this computer · Based on main · 1 commit · /)
   })
 
   it('keeps the default branch, merged, hidden and gone branches, and ones a listed worktree has out, out of the list', () => {

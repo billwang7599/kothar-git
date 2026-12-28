@@ -103,6 +103,17 @@ describe('a comment on a worktree that is gone', () => {
   })
 })
 
+it('says it of one comment, here or on other changes', async () => {
+  const { dir } = newRepo(cleanups)
+  writeFileSync(join(dir, 'a.txt'), 'one\nTWO\nthree\n')
+  const here = reviewOf(dir)
+  here.storage.set(FILE, JSON.stringify([released(dir)]))
+  expect(texts(await here.open())).toContain('Send gives it to the agent.')
+  const elsewhere = reviewOf(dir)
+  elsewhere.storage.set(FILE, JSON.stringify([released('/gone/work/app')]))
+  expect(texts(await elsewhere.open())).toContain('It’s on other changes. Send gives it to the agent.')
+})
+
 it("a comment on a branch follows its repo into the space's own worktree", async () => {
   const { dir, tree } = withWorktree()
   sh(dir, 'checkout', '-q', '-b', 'feat')

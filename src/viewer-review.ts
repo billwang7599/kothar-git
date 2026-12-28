@@ -583,12 +583,14 @@ export function createViewerReview(deps: ReviewDeps) {
     const sent = space ? sentAt.get(space) : undefined
     const read = m.rows.filter((r) => r.read).length
     const elsewhere = n - here.length
+    const send = `Send gives ${n === 1 ? 'it' : 'them all'} to the agent${n === 1 ? '.' : ' in one message.'}`
+    const where = !elsewhere ? '' : n === 1 ? 'It’s on other changes. ' : `${here.length} here and ${elsewhere} on other changes. `
     const comments: ExtensionView[] = n
       ? [
           { type: 'heading', text: `${plural(n, 'comment')} waiting` },
           {
             type: 'text',
-            text: elsewhere ? `${here.length} here and ${elsewhere} on other changes. Send gives them all to the agent in one message.` : 'Send gives them all to the agent in one message.',
+            text: `${where}${send}`,
             tone: 'muted',
             small: true,
           },
