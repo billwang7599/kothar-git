@@ -253,8 +253,8 @@ describe('the Git tab', () => {
     // Time passing, Read git again and a whole turn don't ask GitHub again; the list says how old it is.
     clock.now += 5 * 60_000
     const later = await t.panel(id)
-    expect(rowsIn(later).find((r) => r.label === 'Fix it')).toMatchObject({ description: expect.stringMatching(/^#7 · On main · /), popup: REVIEW })
-    expect(textOf(later)).toContain('Open on GitHub as of your last Fetch, 5 min ago. Newest first.')
+    expect(rowsIn(later).find((r) => r.label === 'Fix it')).toMatchObject({ description: expect.stringMatching(/^#7 · Based on main · /), popup: REVIEW })
+    expect(textOf(later)).toContain('Open on GitHub as of your last Fetch, 5\u00a0min\u00a0ago. Newest first.')
     await t.panel(id, { action: { name: 'refresh' } })
     await t.send(id)
     await t.panel(id)

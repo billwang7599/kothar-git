@@ -44,15 +44,16 @@ export const commentRow = (c: ReviewComment, description: string): ExtensionList
   button: { label: 'Delete', hint: 'Delete this comment', action: { name: DELETE_LISTED, value: c.id } },
 })
 
-// "5 min ago", "3 h ago", "yesterday", "4 days ago", from a time in ms.
+// "5 min ago", "3 h ago", "yesterday", "4 days ago", from a time in ms. Its spaces don't break, so a narrow sidebar never
+// leaves "1" at the end of one line and "min ago" on the next.
 export function ago(at: number, now: number): string {
   const min = Math.floor((now - at) / 60_000)
   if (min < 1) return 'just now'
-  if (min < 60) return `${min} min ago`
+  if (min < 60) return `${min}\u00a0min\u00a0ago`
   const hours = Math.floor(min / 60)
-  if (hours < 24) return `${hours} h ago`
+  if (hours < 24) return `${hours}\u00a0h\u00a0ago`
   const days = Math.floor(hours / 24)
-  return days === 1 ? 'yesterday' : days < 60 ? `${days} days ago` : `${Math.floor(days / 30)} months ago`
+  return days === 1 ? 'yesterday' : days < 60 ? `${days}\u00a0days\u00a0ago` : `${Math.floor(days / 30)}\u00a0months\u00a0ago`
 }
 
 // Whether the chat works right in the user's folder, with no worktree of its own (yet).
@@ -144,7 +145,7 @@ type Row = { item: ExtensionListItem; haystack: string }
 // What a branch sits on, in words: a pull request's number when it has one, else its newest work's words.
 function onWords(b: Branch, part: RepoPart): string {
   const parent = b.parent ? part.stacks?.byName.get(b.parent) : undefined
-  if (!parent) return `On ${part.stacks?.baseName ?? 'main'}`
+  if (!parent) return `Based on ${part.stacks?.baseName ?? 'main'}`
   const pr = part.prs?.get(parent.name)
   return pr ? `Stacked on #${pr.number}` : `Stacked on “${parent.subject || parent.name}”`
 }
