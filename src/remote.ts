@@ -16,9 +16,10 @@ const FILE = 'remote.json'
 // No password prompt can open behind Kothar's back: git and gh fail at once instead, with words we can show.
 export const NO_PROMPTS = { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GCM_INTERACTIVE: 'never' }
 
-// Per worktree path: when the last Fetch ended, each checked-out branch's pull request (any state, so the cleanup can
-// tell a merged one), and the repo's open pull requests by branch for the Branches part.
-export type RepoRemote = { at: number; prs: Record<string, PrStatus>; open?: Record<string, BranchPr> }
+// Per worktree path: when git fetch last worked, each checked-out branch's pull request (any state, so the cleanup can
+// tell a merged one), and the repo's open pull requests by branch for the Branches part, with when GitHub last listed
+// them (records from before Git 1.1.2 have only at). offGitHub: the last Fetch found the repo isn't on GitHub.
+export type RepoRemote = { at?: number; prs: Record<string, PrStatus>; open?: Record<string, BranchPr>; openAt?: number; offGitHub?: true }
 
 // Why a Fetch didn't get everything, in plain words, with what to do. A repo that isn't on GitHub isn't an error.
 export function fetchError(message: string): string {
@@ -28,10 +29,15 @@ export function fetchError(message: string): string {
   return message.replace(/^fatal: /, '').split('\n')[0]!.trim() || 'Fetch failed.'
 }
 
+const NOT_ON_GITHUB = /no git remotes|none of the git remotes|not a github/i
+// Where gh comes from, as the notice says it and links to it.
+const GH_SITE = 'cli.github.com'
+
 // What gh said, in plain words. again: what to do once it's fixed, for the button the user pressed.
 export function ghError(message: string, again = 'fetch again'): string | undefined {
-  if (/no git remotes|none of the git remotes|not a github|could not determine|no default remote/i.test(message)) return undefined
-  if (/ENOENT|command not found/i.test(message)) return 'Pull requests need GitHub’s gh command, which isn’t installed.'
+  if (NOT_ON_GITHUB.test(message) || /could not determine|no default remote/i.test(message)) return undefined
+  // "couldn't find gh" is Kothar's own wording for a command that isn't there.
+  if (/ENOENT|command not found|couldn['’]t find gh\b/i.test(message)) return `Pull requests need GitHub’s gh command, which isn’t installed. Get it from ${GH_SITE}, then ${again}.`
   if (/gh auth login|not logged in|authentication|HTTP 401/i.test(message)) return `Not signed in to GitHub. Run gh auth login in Terminal, then ${again}.`
   if (/could not resolve|timed out|connect|network|EAI_AGAIN/i.test(message)) return `Couldn’t reach GitHub. Check you’re online, then ${again}.`
   return `GitHub said: ${message.split('\n')[0]!.trim()}`
@@ -125,7 +131,17 @@ export function createRemote(now: () => number) {
     const open = of(host, path)?.open
     return open ? new Map(Object.entries(open)) : undefined
   }
-  // When the newest Fetch of any of these worktrees ended.
+  // When GitHub last listed the pull requests shown for these worktrees: the oldest, so none is older than it says.
+  const openAt = (host: ExtensionHost, paths: string[]) => {
+    const times = paths.flatMap((p) => {
+      const kept = of(host, p)
+      const at = kept?.open && (kept.openAt ?? kept.at)
+      return at === undefined ? [] : [at]
+    })
+    return times.length ? Math.min(...times) : undefined
+  }
+  const offGitHub = (host: ExtensionHost, path: string) => of(host, path)?.offGitHub === true
+  // When git fetch last worked for any of these worktrees.
   const fetchedAt = (host: ExtensionHost, paths: string[]) => {
     const times = paths.map((p) => of(host, p)?.at).filter((t): t is number => t !== undefined)
     return times.length ? Math.max(...times) : undefined
@@ -146,13 +162,20 @@ export function createRemote(now: () => number) {
         [...byFolder.values()].map(async (group) => {
           const cwd = group[0]!.path
           const remotes = await tryRun(host.run, 'git', ['-C', cwd, 'remote'], cwd, GIT_TIMEOUT_MS)
-          if (remotes.code === 0 && remotes.stdout.trim()) {
+          const noRemote = remotes.code === 0 && !remotes.stdout.trim()
+          let gitWorked = true
+          if (remotes.code === 0 && !noRemote) {
             const fetched = await tryRun(host.run, 'git', ['-C', cwd, 'fetch', '--prune', '--quiet'], cwd, FETCH_TIMEOUT_MS)
-            if (fetched.code !== 0) problems.push(fetchError(fetched.stderr))
+            if (fetched.code !== 0) {
+              gitWorked = false
+              problems.push(fetchError(fetched.stderr))
+            }
           }
           const fields = 'number,title,headRefName,url,statusCheckRollup,isCrossRepository'
           const list = await tryRun(host.run, 'gh', ['pr', 'list', '--state', 'open', '--limit', String(LIMIT), '--json', fields], cwd, GH_TIMEOUT_MS)
-          const listProblem = list.code === 0 ? undefined : ghError(list.stderr)
+          // With no remote it can't be on GitHub, whatever gh (missing, signed out) says about itself.
+          const off = list.code !== 0 && (noRemote || NOT_ON_GITHUB.test(list.stderr))
+          const listProblem = list.code === 0 || off ? undefined : ghError(list.stderr)
           if (listProblem) problems.push(listProblem)
           const open = list.code === 0 ? parsePrList(list.stdout, checksOf) : undefined
           // gh can't reach GitHub at all: don't ask once a branch.
@@ -179,11 +202,15 @@ export function createRemote(now: () => number) {
                 if (pr) prs[branch] = pr
               }
               const before = store[t.path]
-              // What gh couldn't read stays as the last Fetch had it, so a failed one doesn't blank the tab.
+              const at = gitWorked ? now() : before?.at
+              // What gh couldn't read stays as the last Fetch had it, with its age, so a failed one doesn't blank the tab.
+              const openWas = before?.openAt ?? before?.at
+              const kept = before?.open && !ghWorks && !off ? { open: before.open, ...(openWas !== undefined && { openAt: openWas }) } : {}
               store[t.path] = {
-                at: now(),
+                ...(at !== undefined && { at }),
                 prs: ghWorks ? prs : (before?.prs ?? {}),
-                ...(open ? { open: Object.fromEntries(open) } : before?.open && !ghWorks ? { open: before.open } : {}),
+                ...(open ? { open: Object.fromEntries(open), openAt: now() } : kept),
+                ...(off && { offGitHub: true as const }),
               }
             }),
           )
@@ -203,7 +230,7 @@ export function createRemote(now: () => number) {
     const store = all(host)
     const before = store[path]
     const plain = [...open].map(([name, pr]): [string, BranchPr] => [name, { number: pr.number, title: pr.title, url: pr.url, ...(pr.checks && { checks: pr.checks }) }])
-    store[path] = { at: before?.at ?? now(), prs: before?.prs ?? {}, open: Object.fromEntries(plain) }
+    store[path] = { ...(before?.at !== undefined && { at: before.at }), prs: before?.prs ?? {}, open: Object.fromEntries(plain), openAt: now() }
     save()
   }
 
@@ -217,6 +244,8 @@ export function createRemote(now: () => number) {
   return {
     prOf,
     openPrs,
+    openAt,
+    offGitHub,
     fetchedAt,
     fetchAll,
     noteOpen,
@@ -235,8 +264,9 @@ export function fetchButton(options: { fetching: boolean; at?: number; now: numb
   return { type: 'button', label: 'Fetch', variant: 'ghost', action: { name: 'fetch' }, hint }
 }
 
-// What a Fetch that failed says, at the top of the tab, with Try again.
+// What a Fetch that failed says, at the top of the tab, with Try again, and where to get gh when that's what is missing.
 export function fetchNotice(error: string | undefined): ExtensionView[] {
   if (!error) return []
-  return [{ type: 'notice', tone: 'error', text: error, buttons: [{ type: 'button', label: 'Try again', variant: 'normal', action: { name: 'fetch' } }] }]
+  const site: ExtensionView[] = error.includes(GH_SITE) ? [{ type: 'link', text: 'Get gh', url: `https://${GH_SITE}` }] : []
+  return [{ type: 'notice', tone: 'error', text: error, buttons: [{ type: 'button', label: 'Try again', variant: 'normal', action: { name: 'fetch' } }, ...site] }]
 }

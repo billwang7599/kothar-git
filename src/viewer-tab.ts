@@ -101,6 +101,8 @@ export type RepoPart = {
   stacks?: RepoStacks
   // Open pull requests by branch, as of the last Fetch; undefined when no Fetch read them.
   prs?: Map<string, BranchPr>
+  // The last Fetch found it isn't on GitHub, so it has no pull requests.
+  offGitHub?: true
   // Branches checked out in a worktree the tab lists above: their work is there already.
   inWorktrees: Set<string>
 }
@@ -112,7 +114,9 @@ export type TabInput = {
   repos: RepoPart[]
   comments: Waiting[]
   now: number
-  fetchedAt?: number
+  // When GitHub last listed the pull requests shown, and whether the last Fetch had a problem.
+  listedAt?: number
+  fetchFailed?: boolean
   query?: string
   // How many extra pages each part shows ("prs", "local").
   more: Record<string, number>
@@ -323,7 +327,14 @@ export function tabView(input: TabInput, popup: string): ExtensionView[] {
 
   // Pull requests, for a tab that shows the space's own repos (a subagent's shows only its worktree).
   if (!input.repos.length) return parts
-  const asOf = input.fetchedAt !== undefined ? `Open on GitHub as of your last Fetch, ${ago(input.fetchedAt, input.now)}. Newest first.` : undefined
+  const listed = input.listedAt !== undefined ? ago(input.listedAt, input.now) : undefined
+  const asOf = listed && (input.fetchFailed ? `Open on GitHub when it last answered, ${listed}. Newest first.` : `Open on GitHub as of your last Fetch, ${listed}. Newest first.`)
+  // Why there's no list yet.
+  const unlisted = input.repos.every((r) => r.offGitHub)
+    ? `${input.repos.length === 1 ? 'This repo isn’t' : 'These repos aren’t'} on GitHub, so there are no pull requests to show.`
+    : input.fetchFailed
+      ? 'Open pull requests show here once a Fetch reaches GitHub.'
+      : 'Press Fetch above to see this repo’s open pull requests. Nothing is asked of GitHub until you do.'
   parts.push({
     type: 'section',
     title: 'Pull requests',
@@ -332,7 +343,7 @@ export function tabView(input: TabInput, popup: string): ExtensionView[] {
     open: folded('prs', true),
     ...(fetched && { badges: count(prs.length) }),
     children: !fetched
-      ? [{ type: 'empty', text: 'Press Fetch above to see this repo’s open pull requests. Nothing is asked of GitHub until you do.' }]
+      ? [{ type: 'empty', text: unlisted }]
       : [
           ...(asOf && !searching ? [{ type: 'text' as const, text: asOf, tone: 'muted' as const, small: true }] : []),
           ...(prs.length ? shownRows(prs, 'prs', input) : [{ type: 'text' as const, text: 'No open pull requests.', tone: 'muted' as const, small: true }]),

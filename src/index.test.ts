@@ -306,8 +306,12 @@ describe('the Git tab', () => {
           ? { code: 0, stdout: args[1] === 'list' ? '[]' : '', stderr: '' }
           : { code: 4, stdout: '', stderr: 'To get started with GitHub CLI, please run:  gh auth login' },
       )) as unknown as Gh
+    const origin = tempDir()
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin])
+    const dir = repo()
+    sh(dir, 'remote', 'add', 'origin', origin)
     const t = await start(() => {}, gh)
-    const id = t.create('Repo', [repo()])
+    const id = t.create('Repo', [dir])
     await t.panel(id)
     const seen = t.messages.length
     t.handle({ type: 'extension.panel.action', chatId: id, extension: 'git', panel: 'changes', action: { name: 'fetch' } })
