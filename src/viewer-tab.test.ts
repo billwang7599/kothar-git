@@ -70,7 +70,7 @@ describe('the Git tab as one list', () => {
       ['feat/a', pr(41, 'Add a sign-in page')],
       ['feat/b', pr(42, 'Remember me', { checks: 'failing' })],
     ])
-    const views = tabView(input({ fetchedAt: NOW - 4 * 60_000 }, { stacks, prs }), REVIEW)
+    const views = tabView(input({ listedAt: NOW - 4 * 60_000 }, { stacks, prs }), REVIEW)
     const prPart = section(views, 'Pull requests')
     expect(prPart.badges).toEqual([{ text: '2', tone: 'faint' }])
     expect(items(prPart).map((i) => [i.label, i.description, i.badges?.map((b) => b.text)])).toEqual([
@@ -114,7 +114,7 @@ describe('the Git tab as one list', () => {
       ...Array.from({ length: 116 }, (_, i) => branch(`idea-${i}`, { pushed: false, date: NOW / 1000 - i * 60 })),
     ]
     const prs = new Map(Array.from({ length: 195 }, (_, i) => [`feat/p${i}`, pr(1000 + i, `Billing: step ${i}`)] as const))
-    const big = input({ fetchedAt: NOW }, { stacks: stacksOf(branches), prs })
+    const big = input({ listedAt: NOW }, { stacks: stacksOf(branches), prs })
     let views = tabView(big, REVIEW)
     expect(views[0]).toMatchObject({ type: 'search', action: 'search' })
     expect(section(views, 'Pull requests').badges).toEqual([{ text: '195', tone: 'faint' }])

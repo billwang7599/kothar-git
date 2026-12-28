@@ -566,11 +566,13 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
             [...own.values()].map(async (t) => {
               const stacks = await stacksOf(host, chat.id, t.path).catch(() => undefined)
               const prs = remote.openPrs(host, t.path)
-              return { path: t.path, name: several ? basename(t.folder) : basename(t.folder), ...(stacks && { stacks }), ...(prs && { prs }), inWorktrees }
+              return { path: t.path, name: several ? basename(t.folder) : basename(t.folder), ...(stacks && { stacks }), ...(prs && { prs }), ...(remote.offGitHub(host, t.path) && { offGitHub: true as const }), inWorktrees }
             }),
           )
           const comments = review.waiting(host, chat.id)
-          const at = remote.fetchedAt(host, [...own.values()].map((t) => t.path))
+          const paths = [...own.values()].map((t) => t.path)
+          const at = remote.fetchedAt(host, paths)
+          const listedAt = remote.openAt(host, paths)
           const sent = review.sentOf(host, chat.id)
           const send: ExtensionView[] = comments.length
             ? [{ type: 'button', label: `Send ${plural(comments.length, 'comment')}`, variant: 'primary', action: { name: 'send' }, hint: 'In one message to the space’s agent' }]
@@ -594,7 +596,8 @@ export function createGitExtension(options: { now?: () => number } = {}): Extens
                   repos,
                   comments,
                   now: now(),
-                  ...(at !== undefined && { fetchedAt: at }),
+                  ...(listedAt !== undefined && { listedAt }),
+                  ...(remote.errorOf(chat.id) && { fetchFailed: true }),
                   ...(tab.query && { query: tab.query }),
                   more: tab.more,
                   folds: tab.folds,

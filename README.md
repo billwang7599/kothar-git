@@ -33,8 +33,9 @@ and comments: to commit, push, merge or clean up, ask the agent in the chat.
   top of the review, with its files marked. Ask the agent in the chat to finish or undo it.
 - **Fetch, only when you ask:** the tab's Fetch button runs `git fetch --prune` and asks GitHub (through `gh`) about pull
   requests. Nothing else in the extension reaches past your computer: drawing the tab, a turn ending, the cleanup and
-  **Read git again** read only local git and what the last Fetch found. If it can't reach the remote or `gh` isn't
-  signed in, the tab says so with Try again. What it found is kept, so it's still there after a restart.
+  **Read git again** read only local git and what the last Fetch found. If it can't reach the remote, or `gh` isn't
+  installed or signed in, the tab says so with Try again. A repo that isn't on GitHub needs no `gh`. What it
+  found is kept, so it's still there after a restart.
 - **Light on a busy space:** with many subagent worktrees, the tab reads the changes of those still working, then the
   first dozen of the rest (waiting for review first); the others are counted, and **Check 24 more** reads the next
   ones. After an agent's edit or command, only its own worktree is read again; a commit to the branch the others count
